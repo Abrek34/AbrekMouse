@@ -69,7 +69,7 @@ static const char* g_section = "";
 // --filter / --list modları kasıtlı olarak az fonksiyon koşar, bu yüzden
 // meta-kontrol yalnız TAM koşuda uygulanır.
 static int  g_test_functions_run = 0;
-static constexpr int EXPECTED_TEST_FUNCTIONS = 153;
+static constexpr int EXPECTED_TEST_FUNCTIONS = 155;
 
 static bool        g_section_active = true;   // current section runs assertions
 static bool        g_list_only      = false;  // --list: print names, skip asserts
@@ -224,6 +224,12 @@ static void test_logitech_receiver_discovery() {
         EXPECT(has_advanced_nano);
     }
     EXPECT(std::string(logitech_receiver_kind_name(logitech_receiver_kind::lightspeed)) == "Lightspeed");
+    // Receiver product classification is used to prefer a device-specific
+    // hidraw node over the receiver's shared HID++ interface.
+    EXPECT(is_logitech_receiver_product(0xc54d));
+    EXPECT(!is_logitech_receiver_product(0x40a9));
+    EXPECT(logitech_receiver_max_paired_devices(0xc54d) == 1);
+    EXPECT(logitech_receiver_max_paired_devices(0x40a9) == 0);
     std::filesystem::remove_all(root);
 }
 
@@ -1066,6 +1072,110 @@ static void test_hidpp_hw_sync_guard() {
         // Without the guard every one of those 7 applies would pay both
         // round-trips; 6 of the 10 possible writes are avoided here.
         EXPECT(blocking_writes == 6);
+    }
+
+    SECTION("apply_hidpp_dpi — hardware DPI change syncs the write sentinel");
+    {
+        // A mouse-side DPI button moves the sensor; apply_hidpp_dpi() records
+        // the observed DPI in hw_sync.  A later profile apply wanting the old
+        // DPI must schedule a set_dpi instead of being skipped as "unchanged".
+        const void* t = reinterpret_cast<const void*>(0x1);
+        hidpp_hw_sync s;
+        s.mark_attempted(t, 1000, 3200);
+        s.dpi = 1600;
+        const auto plan = s.plan_for(t, 1000, 3200);
+        EXPECT(!plan.polling_rate);
+        EXPECT(plan.dpi);
+    }
+}
+
+// ── device_id ↔ HID++ identity matching ──────────────────────────────────────
+static void test_hidpp_device_id_matches() {
+    SECTION("device_id ↔ HID++ identity: serial, phys, path and fallbacks");
+    constexpr uint16_t kLogi = 0x046d;
+    constexpr uint16_t kPid  = 0xc52b;
+    EXPECT(hidpp_device_id_matches("usb:046d:c52b:ABC123", kLogi, kPid, "ABC123"));
+    EXPECT(!hidpp_device_id_matches("usb:046d:c52b:ABC123", kLogi, kPid, "OTHER"));
+    // Serials containing ':' must be compared whole, not by last segment.
+    EXPECT(hidpp_device_id_matches("usb:046d:c52b:AB:CD:EF", kLogi, kPid, "AB:CD:EF"));
+    EXPECT(!hidpp_device_id_matches("usb:046d:c52b:AB:CD:EF", kLogi, kPid, "EF"));
+    // No substring matching: a partial serial must not claim another mouse.
+    EXPECT(!hidpp_device_id_matches("usb:046d:c52b:ABC123", kLogi, kPid, "ABC"));
+    // Serial-less HID++ device falls back to vendor:product.
+    EXPECT(hidpp_device_id_matches("usb:046d:c52b:ABC123", kLogi, kPid, ""));
+    EXPECT(!hidpp_device_id_matches("usb:046d:c52b:ABC123", kLogi, 0xc548, ""));
+    // phys tail contains colons; must not be mistaken for a serial.
+    EXPECT(hidpp_device_id_matches(
+        "usb:046d:c52b:phys:usb-0000:00:14.0-3/input1:1", kLogi, kPid, ""));
+    EXPECT(hidpp_device_id_matches(
+        "usb:046d:c52b:phys:usb-0000:00:14.0-3/input1:1", kLogi, kPid, "SERIAL"));
+    // by-id and eventN path tails match by vendor:product.
+    EXPECT(hidpp_device_id_matches(
+        "usb:046d:c52b:/dev/input/by-id/usb-Logitech-event-mouse",
+        kLogi, kPid, "SERIAL"));
+    EXPECT(hidpp_device_id_matches("usb:046d:c52b:/dev/input/event7",
+                                   kLogi, kPid, ""));
+    // Empty or absent tail.
+    EXPECT(hidpp_device_id_matches("usb:046d:c52b", kLogi, kPid, "SERIAL"));
+    EXPECT(hidpp_device_id_matches("usb:046d:c52b:", kLogi, kPid, "SERIAL"));
+    // Bare serial (no vid/pid) and bare path.
+    EXPECT(hidpp_device_id_matches("DEADBEEF", kLogi, kPid, "DEADBEEF"));
+    EXPECT(!hidpp_device_id_matches("DEADBEEF", kLogi, kPid, ""));
+    EXPECT(!hidpp_device_id_matches("/dev/input/event3", kLogi, kPid, "DEADBEEF"));
+    // Malformed hex is rejected.
+    EXPECT(!hidpp_device_id_matches("usb:zzzz:c52b:ABC", kLogi, kPid, "ABC"));
+    EXPECT(!hidpp_device_id_matches("", kLogi, kPid, ""));
+    // Real Lightspeed wireless device: evdev reports lowercase/dash serial
+    // while HID++ DeviceInfo returns uppercase hex without separators.
+    EXPECT(hidpp_device_id_matches("usb:046d:40a9:d2-b0-fe-8c",
+                                   kLogi, 0x40a9, "D2B0FE8C"));
+    EXPECT(hidpp_device_id_matches("usb:046d:c52b:ab-cd-ef",
+                                   kLogi, kPid, "AB:CD:EF"));
+    EXPECT(!hidpp_device_id_matches("usb:046d:40a9:d2-b0-fe-8c",
+                                    kLogi, 0x40a9, "D2B0FE8D"));
+    EXPECT(hidpp_device_id_matches("d2-b0-fe-8c", kLogi, 0x40a9, "D2B0FE8C"));
+    EXPECT(!hidpp_device_id_matches("usb:046d:c52b:ABC123",
+                                    kLogi, kPid, "abc124"));
+}
+
+// ── outer device_profile.name ↔ inner profile.name sync ──────────────────────
+static void test_profile_inner_name_sync() {
+    SECTION("profile name — outer name mirrors into inner profile.name");
+    {
+        device_profile dp;
+        dp.name = "gaming";
+        EXPECT(std::string(dp.prof.name) == "default");
+        std::string json_str = profile_to_json(dp);
+        auto j = nlohmann::json::parse(json_str);
+        EXPECT(j["name"].get<std::string>() == "gaming");
+        EXPECT(j["profile"]["name"].get<std::string>() == "gaming");
+        device_profile dp2 = profile_from_json(json_str);
+        EXPECT(dp2.name == "gaming");
+        EXPECT(std::string(dp2.prof.name) == "gaming");
+    }
+    {
+        // Older/hand-edited file with mismatched inner name: outer wins.
+        nlohmann::json j = nlohmann::json::object();
+        j["name"] = "outer";
+        j["device_id"] = "";
+        j["dpi"] = 800;
+        j["polling_rate"] = 1000;
+        j["profile"] = nlohmann::json{{"name", "inner"}};
+        device_profile dp = profile_from_json(j.dump());
+        EXPECT(dp.name == "outer");
+        EXPECT(std::string(dp.prof.name) == "outer");
+    }
+    {
+        // Empty outer name keeps the inner name instead of blanking it.
+        nlohmann::json j = nlohmann::json::object();
+        j["name"] = "";
+        j["device_id"] = "";
+        j["dpi"] = 800;
+        j["polling_rate"] = 1000;
+        j["profile"] = nlohmann::json{{"name", "keep"}};
+        device_profile dp = profile_from_json(j.dump());
+        EXPECT(dp.name.empty());
+        EXPECT(std::string(dp.prof.name) == "keep");
     }
 }
 
@@ -8630,6 +8740,25 @@ static void test_config_unicode_names() {
     EXPECT(cfg2.active_profile == dp.name);
 
     std::remove(tmp.c_str());
+
+    // T43-14: a name longer than MAX_NAME_LEN must be truncated on a UTF-8
+    // code-point boundary, never mid-sequence.
+    {
+        nlohmann::json j = nlohmann::json::object();
+        j["name"] = std::string(MAX_NAME_LEN - 1, 'a') + "\xC3\xA9"; // + 'é'
+        j["profile"] = nlohmann::json{{"name", "ignored"}};
+        device_profile t = profile_from_json(j.dump());
+        EXPECT(t.name.size() == MAX_NAME_LEN - 1);
+        EXPECT(t.name.back() == 'a');
+        EXPECT(std::string(t.prof.name) == t.name);
+
+        nlohmann::json j2 = nlohmann::json::object();
+        j2["name"] = std::string(MAX_NAME_LEN - 2, 'b') + "\xE2\x82\xAC"; // + '€'
+        j2["profile"] = nlohmann::json{{"name", "ignored"}};
+        device_profile t2 = profile_from_json(j2.dump());
+        EXPECT(t2.name.size() == MAX_NAME_LEN - 2);
+        EXPECT(t2.name.back() == 'b');
+    }
 }
 
 /// Test synchronous mode edge cases: sc=0, power boundary, speed near sync_speed.
@@ -10525,6 +10654,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_logitech_quirks_model_id_shape);
     RUN_TEST(test_hidpp_short_payload_budget);
     RUN_TEST(test_hidpp_hw_sync_guard);
+    RUN_TEST(test_hidpp_device_id_matches);
+    RUN_TEST(test_profile_inner_name_sync);
     RUN_TEST(test_hidpp_hw_queue_ownership);
     RUN_TEST(test_hidpp_hw_queue_dedup);
     RUN_TEST(test_hidpp_hw_queue_fifo);

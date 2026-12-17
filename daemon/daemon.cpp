@@ -1,5 +1,6 @@
 #include "daemon.hpp"
 #include "motion_math.hpp"
+#include "../include/logitech_receiver.hpp"
 #include <libevdev/libevdev.h>
 #include <libevdev/libevdev-uinput.h>
 
@@ -475,6 +476,7 @@ void AccelDaemon::log(const std::string& msg, bool verbose_only) {
 
 bool AccelDaemon::start(const std::string& config_path) {
     if (running_.load()) return true;
+    stopped_.store(false, std::memory_order_release);
 
     {   // D-1: main thread writes config_path_/config_ here while the IPC
         // server (started before start() by main.cpp) may already read them
@@ -583,6 +585,10 @@ bool AccelDaemon::start(const std::string& config_path) {
 }
 
 void AccelDaemon::stop() {
+    // main() calls stop() and then ~AccelDaemon() calls it again.  Without
+    // this guard the second call re-ran teardown and restore_onboard_profiles()
+    // and logged "Daemon stopped." twice.
+    if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
     running_.store(false);
     if (loop_thread_.joinable()) loop_thread_.join();
     if (hidpp_thread_.joinable()) hidpp_thread_.join();
@@ -691,7 +697,9 @@ bool AccelDaemon::push_config(const std::string& json_str) {
                 save_q_.clear();
                 log("Config push coalesced (N pending saves dropped).", true);
             }
-            save_q_.emplace_back(std::move(cfg), config_path_);
+            // Use the snapshot taken under devices_mutex_ at entry; reading
+            // config_path_ here raced with start()/apply reloads.
+            save_q_.emplace_back(std::move(cfg), cfg_path);
         }
         log("Config push queued for save (" + cfg_path + ").", true);
         return true;
@@ -1160,6 +1168,20 @@ const device_profile* AccelDaemon::find_profile(const std::string& dev_id) const
 // Defined with the timing helpers below; used by the focus debounce.
 static inline uint64_t now_ns();
 
+/// Identity profile for a device that currently matches no configured profile
+/// (focus moved away from an app-scoped profile, or a reload removed the
+/// matching profile).  Acceleration is disabled (profile's default noaccel
+/// mode), while the device's current hardware DPI / polling rate are kept so
+/// a focus switch does not queue HID++ writes that reset the mouse to 800 DPI.
+static device_profile neutral_profile_for(const mouse_device& dev) {
+    device_profile p;
+    p.dev_cfg.dpi = std::clamp(dev.dpi, 1, 32000);
+    p.dev_cfg.polling_rate = std::clamp(dev.poll_rate,
+                                        static_cast<int>(POLL_RATE_MIN),
+                                        static_cast<int>(POLL_RATE_MAX));
+    return p;
+}
+
 void AccelDaemon::apply_active_app() {
     // T39-IPC06: coalesce focus flapping (A/B/A/B) instead of re-applying
     // every profile and kicking a rescan on each report.  A report inside the
@@ -1214,7 +1236,11 @@ void AccelDaemon::apply_active_app() {
                 to_destroy.push_back(std::move(*it));
                 it = devices_.erase(it);
             } else {
+                // No matching profile (e.g. the only profiles are app-bound
+                // and focus moved to an unmatched app): apply identity in
+                // place instead of leaving the previous app's profile active.
                 if (prof) apply_profile(*it, *prof);
+                else      apply_profile(*it, neutral_profile_for(*it));
                 ++it;
             }
         }
@@ -1236,31 +1262,6 @@ void AccelDaemon::apply_active_app() {
 
 std::pair<std::shared_ptr<HidppTransport>, uint8_t>
 AccelDaemon::find_hidpp_transport(const mouse_device& dev) const {
-    std::string needle;
-    // Check if device_id contains a serial number (format: usb:VVVV:PPPP:SERIAL)
-    size_t serial_pos = dev.device_id.find_last_of(':');
-    if (serial_pos != std::string::npos && serial_pos + 1 < dev.device_id.size()) {
-        needle = dev.device_id.substr(serial_pos + 1);
-    } else {
-        // Fallback to vendor:product (format: usb:VVVV:PPPP or usb:VVVV:PPPP:)
-        size_t first_colon = dev.device_id.find(':');
-        if (first_colon != std::string::npos) {
-            size_t second_colon = dev.device_id.find(':', first_colon + 1);
-            if (second_colon != std::string::npos) {
-                size_t third_colon = dev.device_id.find(':', second_colon + 1);
-                if (third_colon != std::string::npos) {
-                    // Format: usb:VVVV:PPPP:SERIAL or usb:VVVV:PPPP:
-                    needle = dev.device_id.substr(first_colon + 1, third_colon - first_colon - 1);
-                } else {
-                    // Format: usb:VVVV:PPPP (no trailing colon)
-                    needle = dev.device_id.substr(first_colon + 1);
-                }
-            }
-        }
-    }
-
-    if (needle.empty()) return {nullptr, 0xFF};
-
     // LOCK DISCIPLINE (AB-BA fix): this function does NOT take
     // hidpp_devs_mutex_ — the caller must already hold it.  It used to lock
     // itself, which made the daemon dead-lockable:
@@ -1281,23 +1282,20 @@ AccelDaemon::find_hidpp_transport(const mouse_device& dev) const {
     // order.  scoped_lock's try-and-back-off makes the relative order of the
     // two irrelevant, so a future site cannot reintroduce the inversion.
     for (const auto& hidpp_dev : hidpp_devs_) {
-        bool match = false;
-        if (!hidpp_dev.info.serial.empty()) {
-            match = (hidpp_dev.info.serial == needle);
-        } else {
-            char vp_buf[16];
-            std::snprintf(vp_buf, sizeof(vp_buf), "%04x:%04x", hidpp_dev.vendor_id, hidpp_dev.product_id);
-            match = (std::string(vp_buf) == needle);
-        }
-        if (match) {
-            auto it = hidpp_transports_.find(hidpp_dev.hidraw_path);
-            if (it != hidpp_transports_.end() && it->second && it->second->is_open()) {
-                // O31-D1: return the shared_ptr BY VALUE, not .get().  The
-                // caller may keep it after releasing hidpp_devs_mutex_ (the
-                // queued write path does), and the rescan erases map entries
-                // while the worker drains.
-                return {it->second, hidpp_dev.device_index};
-            }
+        // Parses the daemon's composite "usb:VVVV:PPPP:<tail>" form by its
+        // fixed prefix, so colon-containing phys strings and by-id paths are
+        // not mistaken for serials (and serials with ':' survive intact).
+        if (!hidpp_device_id_matches(dev.device_id, hidpp_dev.vendor_id,
+                                     hidpp_dev.product_id,
+                                     hidpp_dev.info.serial))
+            continue;
+        auto it = hidpp_transports_.find(hidpp_dev.hidraw_path);
+        if (it != hidpp_transports_.end() && it->second && it->second->is_open()) {
+            // O31-D1: return the shared_ptr BY VALUE, not .get().  The
+            // caller may keep it after releasing hidpp_devs_mutex_ (the
+            // queued write path does), and the rescan erases map entries
+            // while the worker drains.
+            return {it->second, hidpp_dev.device_index};
         }
     }
     return {nullptr, 0xFF};
@@ -1497,6 +1495,12 @@ void AccelDaemon::apply_new_config(const app_config& new_cfg) {
                 log("Live-updated profile for: " + it->name, true);
                 ++it;
             } else {
+                // A reload that removed/gated the matching profile must not
+                // leave the previous curve active on this device.
+                apply_profile(*it, neutral_profile_for(*it));
+                any_live = true;
+                log("Live-updated identity for: " + it->name +
+                    " (no matching profile)", true);
                 ++it;
             }
         }
@@ -1537,8 +1541,8 @@ void AccelDaemon::apply_new_config(const app_config& new_cfg) {
             // AB-BA fix — apply_profile() needs hidpp_devs_mutex_ (outer), and
             // hidpp_thread_ takes devices_mutex_ (inner) while holding it.
             std::scoped_lock lk(hidpp_devs_mutex_, devices_mutex_);
-            static const device_profile identity{};
-            for (auto& dev : devices_) apply_profile(dev, identity);
+            for (auto& dev : devices_)
+                apply_profile(dev, neutral_profile_for(dev));
             log("Reload: no profile matched — re-applied identity to open devices (fast path).");
         } else {
             // Nothing is open, so the devices have to be (re-)opened — but that
@@ -1963,10 +1967,8 @@ std::string AccelDaemon::apply_hidpp_battery(const hidpp_device& dev,
                                              const hidpp_battery_info& b) {
     if (b.level == 255) return {}; // unknown level — nothing meaningful to merge
 
+    // Display label for log lines: serial when available, else vendor:product.
     std::string needle;
-    // Prefer the HID++ device's serial number (mouse's serial) for matching,
-    // as this uniquely identifies the mouse even behind a Unifying receiver.
-    // Fall back to vendor:product for directly connected mice without serial.
     if (!dev.info.serial.empty()) {
         needle = dev.info.serial;
     } else {
@@ -1981,7 +1983,8 @@ std::string AccelDaemon::apply_hidpp_battery(const hidpp_device& dev,
         mouse_device* match = nullptr;
         int match_count = 0;
         for (auto& m : devices_) {
-            if (m.device_id.find(needle) != std::string::npos) {
+            if (hidpp_device_id_matches(m.device_id, dev.vendor_id,
+                                        dev.product_id, dev.info.serial)) {
                 match = &m;
                 match_count++;
             }
@@ -2007,15 +2010,6 @@ std::string AccelDaemon::apply_hidpp_battery(const hidpp_device& dev,
 std::string AccelDaemon::apply_hidpp_dpi(const hidpp_device& dev, uint16_t dpi) {
     if (dpi == 0) return {};
 
-    std::string needle;
-    if (!dev.info.serial.empty()) {
-        needle = dev.info.serial;
-    } else {
-        char buf[16];
-        std::snprintf(buf, sizeof(buf), "%04x:%04x", dev.vendor_id, dev.product_id);
-        needle = buf;
-    }
-
     std::string msg;
     {
         std::lock_guard<std::mutex> lk(devices_mutex_);
@@ -2025,12 +2019,18 @@ std::string AccelDaemon::apply_hidpp_dpi(const hidpp_device& dev, uint16_t dpi) 
         mouse_device* match = nullptr;
         int match_count = 0;
         for (auto& m : devices_) {
-            if (m.device_id.find(needle) != std::string::npos) {
+            if (hidpp_device_id_matches(m.device_id, dev.vendor_id,
+                                        dev.product_id, dev.info.serial)) {
                 match = &m;
                 match_count++;
             }
         }
         if (match_count == 1) {
+            // Keep the HID++ write-dedup sentinel in sync with the hardware:
+            // a mouse-side DPI button moves the sensor away from the value we
+            // last pushed, so a later profile apply wanting that old DPI must
+            // not be skipped by plan_for() comparing against a stale sentinel.
+            match->hw_sync.dpi = static_cast<int>(dpi);
             if (match->dpi != static_cast<int>(dpi) ||
                 match->detected_dpi != static_cast<int>(dpi)) {
                 msg = "Hardware DPI update on " + match->name + ": " +
@@ -2051,6 +2051,20 @@ std::string AccelDaemon::apply_hidpp_dpi(const hidpp_device& dev, uint16_t dpi) 
     return msg;
 }
 
+
+// A wireless mouse on a Lightspeed receiver can be exposed by TWO hidraw
+// nodes: the receiver's shared HID++ interface (product_id = receiver, e.g.
+// c54d) and the device-specific node (product_id = mouse, e.g. 40a9).  Both
+// answer HID++ target 0x01 and report the same serial/model.  Left alone they
+// would produce two hidpp_devs_ entries, duplicate active battery/DPI queries
+// and duplicate log lines.  Merge them by normalized serial + target index,
+// preferring the device-specific node.
+static bool same_hidpp_wireless_device(const hidpp_device& a,
+                                       const hidpp_device& b) {
+    if (a.device_index != b.device_index) return false;
+    const std::string as = hidpp_normalize_serial(a.info.serial);
+    return !as.empty() && as == hidpp_normalize_serial(b.info.serial);
+}
 
 /// Between drain iterations, keep tabs on queued HID++ notifications without
 /// ever blocking the event loop: each drain opens the hidraw node, consumes a
@@ -2098,8 +2112,18 @@ void AccelDaemon::poll_hidpp_notifications() {
                 if (!seen.count(*it)) it = non_hidpp_paths_.erase(it);
                 else ++it;
             }
+            for (auto it = duplicate_hidpp_paths_.begin();
+                 it != duplicate_hidpp_paths_.end();) {
+                if (!seen.count(*it)) it = duplicate_hidpp_paths_.erase(it);
+                else ++it;
+            }
+            // If a kept HID++ node disappeared, a surviving duplicate node
+            // (e.g. the receiver interface) must be re-identified and take
+            // over instead of staying permanently skipped.
+            if (!removed_paths.empty()) duplicate_hidpp_paths_.clear();
             for (const auto& path : paths) {
-                if (non_hidpp_paths_.count(path)) continue;
+                if (non_hidpp_paths_.count(path) ||
+                    duplicate_hidpp_paths_.count(path)) continue;
                 const bool known = std::any_of(
                     hidpp_devs_.begin(), hidpp_devs_.end(),
                     [&path](const hidpp_device& dev) { return dev.hidraw_path == path; });
@@ -2136,6 +2160,17 @@ void AccelDaemon::poll_hidpp_notifications() {
             identified.push_back(std::move(result));
         }
 
+        // Prefer device-specific nodes over receiver interfaces when both
+        // expose the same wireless mouse, regardless of /dev iteration order.
+        std::stable_sort(identified.begin(), identified.end(),
+                         [](const IdentifiedPath& a, const IdentifiedPath& b) {
+            const bool a_receiver = !a.devices.empty() &&
+                is_logitech_receiver_product(a.devices.front().product_id);
+            const bool b_receiver = !b.devices.empty() &&
+                is_logitech_receiver_product(b.devices.front().product_id);
+            return !a_receiver && b_receiver;
+        });
+
         std::vector<std::string> detected_logs;
         {
             std::lock_guard<std::mutex> lk(hidpp_devs_mutex_);
@@ -2155,6 +2190,15 @@ void AccelDaemon::poll_hidpp_notifications() {
                     continue;
                 }
                 for (auto& dev : result.devices) {
+                    const bool duplicate = std::any_of(
+                        hidpp_devs_.begin(), hidpp_devs_.end(),
+                        [&dev](const hidpp_device& existing) {
+                            return same_hidpp_wireless_device(existing, dev);
+                        });
+                    if (duplicate) {
+                        duplicate_hidpp_paths_.insert(result.path);
+                        continue;
+                    }
                     detected_logs.push_back(
                         "HID++ device detected: " + result.path + " (idx=0x" +
                         std::to_string(static_cast<int>(dev.device_index)) + ")");
@@ -3536,13 +3580,31 @@ static std::string json_str(const std::string& s) {
         else if (c < 0x80)  { out += static_cast<char>(c); ++i; }
         else {
             // Determine the UTF-8 sequence length from the lead byte and
-            // validate the continuation bytes; malformed single bytes escape.
+            // validate continuation bytes plus the decoded code point:
+            // continuation-byte shape alone accepts overlong forms (C0 80),
+            // UTF-16 surrogates (ED A0 80) and code points above U+10FFFF
+            // (F4 90 80 80) — all of which make the JSON unparseable for
+            // strict consumers.  Malformed single bytes escape as \u00XX.
             int len = ((c & 0xE0) == 0xC0) ? 2
                     : ((c & 0xF0) == 0xE0) ? 3
                     : ((c & 0xF8) == 0xF0) ? 4 : 0;
             bool valid = len > 0 && i + static_cast<size_t>(len) <= s.size();
             for (int k = 1; valid && k < len; ++k)
                 valid = (static_cast<unsigned char>(s[i + k]) & 0xC0) == 0x80;
+            if (valid) {
+                uint32_t cp = (len == 2) ? (c & 0x1Fu)
+                            : (len == 3) ? (c & 0x0Fu)
+                                         : (c & 0x07u);
+                for (int k = 1; k < len; ++k)
+                    cp = (cp << 6) |
+                         (static_cast<unsigned char>(s[i + k]) & 0x3Fu);
+                if ((len == 2 && cp < 0x80u) ||
+                    (len == 3 && cp < 0x800u) ||
+                    (len == 4 && cp < 0x10000u) ||
+                    (cp >= 0xD800u && cp <= 0xDFFFu) ||
+                    cp > 0x10FFFFu)
+                    valid = false;
+            }
             if (!valid) {
                 char buf[8];
                 std::snprintf(buf, sizeof buf, "\\u%04x", c);
@@ -3956,6 +4018,7 @@ void AccelDaemon::stop_ipc_server() {
 }
 
 void AccelDaemon::ipc_serve_loop() {
+    uint64_t last_accept_err_log_ns = 0;
     while (ipc_running_.load()) {
         // Guard: stop_ipc_server() may close the fd before we exit.
         int fd = ipc_sock_fd_.load();
@@ -3978,7 +4041,24 @@ void AccelDaemon::ipc_serve_loop() {
         // R6: use the local 'fd' copy instead of ipc_sock_fd_ to avoid TOCTOU race
         // with stop_ipc_server() which may close ipc_sock_fd_ between poll() and accept4().
         int client = accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
-        if (client < 0) continue;
+        if (client < 0) {
+            // Transient conditions: just poll again.  Resource exhaustion
+            // (EMFILE/ENFILE/ENOBUFS/ENOMEM) or a stale fd leaves the listener
+            // readable, so a bare `continue` hot-spun this thread; back off
+            // and throttle the log instead of spinning at 100% CPU.
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ||
+                errno == ECONNABORTED)
+                continue;
+            const uint64_t now = now_ns();
+            if (last_accept_err_log_ns == 0 ||
+                now - last_accept_err_log_ns >= 5'000'000'000ULL) {
+                log("IPC accept4 failed: " + std::string(strerror(errno)) +
+                    " — backing off", true);
+                last_accept_err_log_ns = now;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
         // SEC-1: verify the connecting process belongs to the 'input' group
         // (or is root) via SO_PEERCRED.  The socket file permissions (0660
         // root:input) provide DAC-level gating, but a leaked FD or a race

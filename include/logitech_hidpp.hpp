@@ -6,6 +6,7 @@
 #include <deque>
 #include <memory>
 #include <functional>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <atomic>
@@ -321,6 +322,88 @@ struct hidpp_device {
     bool supports_feature(uint16_t feature_id) const;
 };
 
+/// Match a daemon-built evdev device_id against a HID++ device identity.
+///
+/// `open_input_device()` in daemon/daemon.cpp produces these shapes:
+///   usb:VVVV:PPPP:serial          (EVIOCGUNIQ serial; may contain ':')
+///   usb:VVVV:PPPP:phys:<phys>     (serial-less, per-port phys; ':' inside)
+///   usb:VVVV:PPPP:<path>          (serial-less, by-id or /dev/input path)
+///   usb:VVVV:PPPP                 (serial-less, no tail)
+///   <serial>                      (no vid/pid, EVIOCGUNIQ)
+///   <path>                        (last-resort /dev/input/eventN)
+///
+/// The old caller split on the LAST ':' — wrong for `phys:` and paths — and
+/// compared a raw serial against "%04x:%04x".  This helper parses the fixed
+/// 13-byte "usb:VVVV:PPPP" prefix, takes the whole tail as serial only when it
+/// is neither `phys:`-prefixed nor a path, and prefers serial equality when
+/// both sides carry a serial (the only safe discriminator for two same-model
+/// mice behind one receiver).  Otherwise it falls back to vendor:product.
+/// Normalize a HID++/evdev serial for identity comparison.  The same wireless
+/// mouse is reported with different spellings by the two kernel paths:
+/// evdev's by-id serial is lowercase with '-' separators (`d2-b0-fe-8c`),
+/// while HID++ DeviceInfo returns uppercase hex without separators
+/// (`D2B0FE8C`).  Case and '-'/':' separators are formatting, not identity.
+inline std::string hidpp_normalize_serial(const std::string& serial) {
+    std::string out;
+    out.reserve(serial.size());
+    for (unsigned char c : serial) {
+        if (c == '-' || c == ':') continue;
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+inline bool hidpp_device_id_matches(const std::string& device_id,
+                                    uint16_t vendor_id, uint16_t product_id,
+                                    const std::string& hidpp_serial) {
+    auto hex_digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    auto parse_hex4 = [&](size_t off, uint16_t& out) -> bool {
+        if (off + 4 > device_id.size()) return false;
+        uint16_t v = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            const int d = hex_digit(device_id[off + i]);
+            if (d < 0) return false;
+            v = static_cast<uint16_t>((v << 4) | static_cast<unsigned>(d));
+        }
+        out = v;
+        return true;
+    };
+    constexpr size_t kPrefixLen = 13; // "usb:" + 4 hex + ":" + 4 hex
+    if (device_id.size() >= kPrefixLen &&
+        device_id.compare(0, 4, "usb:") == 0 &&
+        device_id[8] == ':') {
+        uint16_t id_vid = 0, id_pid = 0;
+        if (parse_hex4(4, id_vid) && parse_hex4(9, id_pid)) {
+            std::string serial;
+            if (device_id.size() > kPrefixLen && device_id[kPrefixLen] == ':') {
+                std::string tail = device_id.substr(kPrefixLen + 1);
+                if (!tail.empty() &&
+                    tail.compare(0, 5, "phys:") != 0 &&
+                    tail[0] != '/')
+                    serial = std::move(tail);
+            }
+            if (!hidpp_serial.empty() && !serial.empty()) {
+                const std::string want = hidpp_normalize_serial(hidpp_serial);
+                return !want.empty() &&
+                       want == hidpp_normalize_serial(serial);
+            }
+            return id_vid == vendor_id && id_pid == product_id;
+        }
+    }
+    // Non-composite forms: a bare serial can identify a HID++ device; a bare
+    // /dev/input path carries no identifier to match on.
+    if (!device_id.empty() && device_id[0] != '/' && !hidpp_serial.empty()) {
+        const std::string want = hidpp_normalize_serial(hidpp_serial);
+        return !want.empty() && want == hidpp_normalize_serial(device_id);
+    }
+    return false;
+}
+
 /// ── TEST SEAM (AJ-H) ─────────────────────────────────────────────────────────
 /// The HID++ transport normally talks to a hidraw node.  Everything the
 /// protocol layer does ABOVE the byte level — feature-index resolution,
@@ -517,11 +600,16 @@ public:
     /// if it was previously disabled by us via disable_onboard_profiles_for_write.
     bool restore_onboard_profiles(uint8_t target_device_index = 0xFF);
 
-    // Root feature: get feature set
+    // Root feature: get feature set.  `root_timeout` is the timeout for the
+    // initial ROOT.GetFeature(FEATURE_SET) request; wireless mice asleep on a
+    // receiver can take >900 ms to wake and answer the first request, while
+    // later requests on the same target are fast (~10 ms).
     std::vector<std::pair<uint16_t, uint8_t>> get_feature_set(
-        uint8_t target_device_index = 0xFF);
+        uint8_t target_device_index = 0xFF,
+        std::chrono::milliseconds root_timeout = std::chrono::milliseconds(900));
     std::vector<hidpp_feature_metadata> get_feature_metadata(
-        uint8_t target_device_index = 0xFF);
+        uint8_t target_device_index = 0xFF,
+        std::chrono::milliseconds root_timeout = std::chrono::milliseconds(900));
     bool supports_feature(uint16_t feature_id,
                           uint8_t target_device_index = 0xFF);
 
@@ -565,6 +653,13 @@ private:
     uint8_t next_sw_id();
     std::optional<uint8_t> resolve_feature_index(hidpp_feature_index feature,
                                                  uint8_t target_device_index);
+    /// Read a HID++ 1.0 register from an explicit target index.  Unlike the
+    /// public read_register(), 0xFF is sent literally (the receiver address)
+    /// instead of being replaced by the transport's current device_index_.
+    std::optional<std::vector<uint8_t>> read_register_at(
+        uint8_t target_device_index, uint16_t register_id,
+        const uint8_t* params, size_t param_len,
+        std::chrono::milliseconds timeout);
     bool write_packet(const uint8_t* data, size_t len);
     bool read_packet(uint8_t* buf, size_t max_len, size_t& out_len,
                      std::chrono::milliseconds timeout);

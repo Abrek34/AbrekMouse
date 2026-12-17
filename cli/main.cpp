@@ -615,6 +615,12 @@ static void print_accel_args(const accel_args& a, const std::string& prefix = " 
     };
 
     std::cout << prefix << "mode:             " << mode_str(a.mode) << "\n";
+    // Save/restore the stream format so calling print_accel_args() doesn't
+    // leave std::cout stuck in fixed/4-digit mode for later profiles in list
+    // (the first profile printed rotation with defaultfloat, the second with
+    // fixed — list and show disagreed).
+    const std::ios_base::fmtflags saved_flags = std::cout.flags();
+    const std::streamsize saved_precision = std::cout.precision();
     std::cout << std::fixed << std::setprecision(4);
     std::cout << prefix << "gain:             " << (a.gain ? "true" : "false") << "\n";
     std::cout << prefix << "acceleration:     " << a.acceleration     << "\n";
@@ -638,6 +644,8 @@ static void print_accel_args(const accel_args& a, const std::string& prefix = " 
         }
     };
     std::cout << prefix << "cap_mode:         " << cap_mode_str(a.cap_mode_val) << "\n";
+    std::cout.flags(saved_flags);
+    std::cout.precision(saved_precision);
 }
 
 static void print_profile(const device_profile& dp) {
@@ -880,6 +888,13 @@ static int cmd_duplicate(app_config& cfg, const std::string& config_path,
     // Clear device_id on duplicate — user must explicitly assign the new profile
     // to a device if desired.  This avoids accidental device_id collision.
     dst.device_id.clear();
+    // T45-DUP01: match_app is copied; two profiles bound to the same app are
+    // shadowed by first-match-wins.  Keep the data but warn so the collision
+    // is visible rather than silent.
+    if (!dst.match_app.empty())
+        std::cerr << "Warning: duplicated profile keeps match_app '"
+                  << dst.match_app << "'; both profiles match the same app "
+                     "(first match wins).\n";
     cfg.profiles.push_back(std::move(dst));
     if (!safe_save(cfg, config_path)) return 1;
     std::cout << "Duplicated profile: '" << src_name << "' → '" << dst_name << "'\n";
@@ -1967,7 +1982,9 @@ static int cmd_diff(const app_config& cfg, const std::string& a, const std::stri
 
     device_profile A, B;
     diff_kind kind_a = diff_kind::profile, kind_b = diff_kind::profile;
-    if (!resolve(a, A, kind_a) || !resolve(b, B, kind_b)) return 1;
+    // T45-DIFF01: distinguish a source error (2) from an actual difference
+    // (1) so scripts can tell "diff failed" from "profiles differ".
+    if (!resolve(a, A, kind_a) || !resolve(b, B, kind_b)) return 2;
 
     std::cout << "diff '" << A.name << "' vs '" << B.name << "'\n";
     // L13-10: the note is only meaningful when the two sides are (a) different
@@ -2681,6 +2698,7 @@ static int cmd_monitor(int interval_ms) {
     };
 
     bool header_shown = false;
+    int parse_failures = 0;
     while (!g_monitor_stop) {
         std::string resp = daemon_ipc_query("status");
         if (resp.empty()) {
@@ -2701,9 +2719,21 @@ static int cmd_monitor(int interval_ms) {
         nlohmann::json j;
         try {
             j = nlohmann::json::parse(resp);
+            parse_failures = 0;
         } catch (const std::exception& e) {
-            std::cerr << "Daemon returned unparseable status: " << e.what() << "\n";
-            return 1;
+            // T44-07: a single truncated/slow status response must not kill
+            // the monitor; log once and retry, exiting only if the daemon
+            // keeps returning garbage (10 consecutive failures).
+            if (++parse_failures == 1)
+                std::cerr << "Daemon returned unparseable status: " << e.what()
+                          << " — retrying\n";
+            if (parse_failures >= 10) {
+                std::cerr << "Daemon returned unparseable status "
+                          << parse_failures << " times in a row — monitor exiting.\n";
+                return 1;
+            }
+            usleep(50000);
+            continue;
         }
         const double now_ms = monitor_monotonic_ms();
         const std::string stamp = monitor_time_stamp();

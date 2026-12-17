@@ -33,6 +33,15 @@ const char* logitech_receiver_kind_name(logitech_receiver_kind kind);
 /// True if the product ID is known to NOT support HID++ (e.g. 0xc542 Nano receiver).
 bool is_known_non_hidpp_receiver(unsigned int product_id);
 
+/// True if the product ID is a Logitech USB receiver in the capability table.
+/// Used to distinguish the receiver's shared HID++ interface from a
+/// device-specific hidraw node that exposes the same paired mouse.
+bool is_logitech_receiver_product(unsigned int product_id);
+
+/// Maximum pairing slots advertised for a known receiver product, or 0 when
+/// the product is not in the receiver table.
+int logitech_receiver_max_paired_devices(unsigned int product_id);
+
 /// Enumerate Logitech USB receivers from sysfs. `sysfs_root` is injectable so
 /// the parser can be tested without physical hardware.
 std::vector<logitech_receiver_info>

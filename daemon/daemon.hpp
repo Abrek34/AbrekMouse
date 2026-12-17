@@ -268,6 +268,9 @@ private:
     void log(const std::string& msg, bool verbose_only = false);
 
     std::atomic<bool>   running_             { false };
+    // Idempotent stop(): main() calls stop() explicitly and ~AccelDaemon()
+    // calls it again; the first call performs the teardown, later ones return.
+    std::atomic<bool>   stopped_             { false };
     std::atomic<bool>   reload_flag_         { false };
     std::atomic<bool>   latency_dump_flag_   { false };
     std::thread         loop_thread_;
@@ -333,6 +336,10 @@ private:
     // cached feature maps (post-replug cache is cleared + re-identified).
     std::vector<hidpp_device> hidpp_devs_;
     std::set<std::string> non_hidpp_paths_;
+    // HID++ nodes that duplicate a paired device already owned by a preferred
+    // node (receiver interface vs device-specific node).  Kept out of the
+    // probe loop so they are not re-identified on every 2 s rescan.
+    std::set<std::string> duplicate_hidpp_paths_;
     // shared_ptr, not unique_ptr (O31-D1): a queued HID++ write job holds its
     // own reference, so an unplug that erases this map entry cannot dangle an
     // in-flight write on a kernel hidraw fd.  The rescan at daemon.cpp:1693

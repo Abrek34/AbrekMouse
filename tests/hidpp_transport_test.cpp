@@ -84,6 +84,9 @@ public:
     /// Otomatik üretilen "özel istek" cevapları: (feature_index, function_id)
     /// -> payload.  Bulunamazsa cihaz hata çerçevesi döner.
     std::map<std::pair<uint8_t, uint8_t>, std::vector<uint8_t>> canned;
+    /// HID++ 1.0 register yanıtları: (request_id 0x81RR..0x83RR, ilk parametre
+    /// / alt kayıt) -> payload (ilk bayrak alt kaydı yankılar).
+    std::map<std::pair<uint16_t, uint8_t>, std::vector<uint8_t>> reg_canned;
     /// Bildirilecek hata: istek başarısız sayılır (nullopt döner).
     bool fail_with_error = false;
     /// Cihaz kalıcı olarak ölü mü.
@@ -150,6 +153,32 @@ private:
         // Hata çerçevesi: [2] = 0xFF → is_hidpp_error() bunu yakalar.
         if (fail_with_error) {
             queued.push_back(error_frame(rec));
+            return;
+        }
+        // HID++ 1.0 register read (report 0x10, request id 0x81RR..0x83RR).
+        if (rec.report_id == 0x10 && rec.feature_index >= 0x81 &&
+            rec.feature_index <= 0x83) {
+            const uint16_t rid = static_cast<uint16_t>(
+                (static_cast<uint16_t>(rec.feature_index) << 8) | rec.byte3);
+            const uint8_t sub = rec.params.empty() ? 0 : rec.params[0];
+            auto it = reg_canned.find({rid, sub});
+            if (it == reg_canned.end()) {
+                std::vector<uint8_t> frame(7, 0);
+                frame[0] = 0x10;
+                frame[1] = rec.device_index;
+                frame[2] = 0x8F;
+                frame[3] = rec.byte3;
+                queued.push_back(std::move(frame));
+                return;
+            }
+            std::vector<uint8_t> frame(20, 0);
+            frame[0] = 0x11;
+            frame[1] = rec.device_index;
+            frame[2] = rec.feature_index;
+            frame[3] = rec.byte3;
+            for (size_t i = 0; i < it->second.size() && i + 4 < frame.size(); ++i)
+                frame[4 + i] = it->second[i];
+            queued.push_back(std::move(frame));
             return;
         }
         // ROOT.GetFeature (0x0000 fn 0x00) — params: feature_id (2 bayt BE)
@@ -484,6 +513,45 @@ static void test_hidpp_null_backend_is_safe() {
     EXPECT(!payload.has_value());
 }
 
+static void test_hidpp_pairing_queries_receiver_target() {
+    SECTION("hidpp/pairing-queries-receiver-target");
+    // CLI/GUI set_device_index(1) to query the paired mouse, then call
+    // get_pairing_info().  Receiver register 0x02B5 must still be addressed
+    // to 0xFF (receiver) instead of being redirected to the mouse target 1
+    // by read_register()'s "0xFF = current device" sentinel.
+    auto dev = make_device();
+    dev->reg_canned[{0x83B5, 0x03}] = {0x03, 0, 0, 0, 0, 0, 1};
+    dev->reg_canned[{0x83B5, 0x20}] = {
+        0x20, 0x00, 0x00, 0x40, 0xa9, 0x00, 0x00, 0x00
+    };
+    dev->reg_canned[{0x83B5, 0x40}] = {
+        0x40, 7, 'P', 'R', 'O', ' ', 'X', ' ', '2'
+    };
+    dev->reg_canned[{0x83B5, 0x30}] = {0x30, 0xd2, 0xb0, 0xfe, 0x8c};
+    auto* devp = dev.get();
+    HidppTransport transport(std::move(dev), 0x046d, 0xc54d);
+    transport.set_device_index(0x01);
+    const auto slots = transport.get_pairing_info(0xFF);
+    EXPECT(slots.size() == 1);
+    if (!slots.empty()) {
+        EXPECT(slots[0].occupied);
+        EXPECT(slots[0].pid == 0x40a9);
+        EXPECT(slots[0].name == "PRO X 2");
+        EXPECT(slots[0].serial == "D2B0FE8C");
+    }
+    bool saw_register = false;
+    bool all_receiver_target = true;
+    for (const auto& rec : devp->written) {
+        if (rec.report_id != 0x10 || rec.feature_index < 0x81 ||
+            rec.feature_index > 0x83)
+            continue;
+        saw_register = true;
+        if (rec.device_index != 0xFF) all_receiver_target = false;
+    }
+    EXPECT(saw_register);
+    EXPECT(all_receiver_target);
+}
+
 // ── Ana ───────────────────────────────────────────────────────────────────────
 int main() {
     std::printf("=== HID++ transport protokol testleri (AJ-H) ===\n");
@@ -500,6 +568,7 @@ int main() {
     test_hidpp_dead_backend();
     test_hidpp_onboard_sector_payload_budget();
     test_hidpp_null_backend_is_safe();
+    test_hidpp_pairing_queries_receiver_target();
 
     std::printf("\nHID++ test özeti: %d/%d başarılı, %d başarısız\n",
                 g_passed, g_tests, g_failed);

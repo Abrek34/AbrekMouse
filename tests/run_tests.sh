@@ -397,6 +397,34 @@ PY
     echo "CLI P99 arity/-c\"\" kapısı: ekstra-arg red + -c\"\" red ✓"
     rm -f "$TMPA"
 
+    # ── CLI profile-name sync + show/list format parity ──────────────────────
+    # Outer profile name must be mirrored into the exported inner profile.name,
+    # and print_accel_args() must restore std::cout formatting so later
+    # profiles in `list` print rotation with the same precision as `show`.
+    TMPX=$(mktemp --suffix=.json)
+    TMP_FILES+=( "$TMPX" )
+    rm -f "$TMPX"
+    "$CLI" -c "$TMPX" --no-daemon create-preset cs2 rotA >/dev/null 2>&1
+    "$CLI" -c "$TMPX" --no-daemon create-preset gaming rotB >/dev/null 2>&1
+    "$CLI" -c "$TMPX" --no-daemon set-param default rotation 30 >/dev/null 2>&1
+    "$CLI" -c "$TMPX" --no-daemon set-param rotA rotation 30 >/dev/null 2>&1
+    "$CLI" -c "$TMPX" --no-daemon set-param rotB rotation 30 >/dev/null 2>&1
+    ROT_SHOW=$("$CLI" -c "$TMPX" --no-daemon show rotB | grep '^  rotation:')
+    ROT_LIST=$("$CLI" -c "$TMPX" --no-daemon list | grep '^  rotation:' | sort -u)
+    if [ "$ROT_LIST" != "$ROT_SHOW" ] || \
+       [ "$(printf '%s\n' "$ROT_LIST" | wc -l)" -ne 1 ]; then
+        echo "FAIL: list/show rotation formatting drifted: show='$ROT_SHOW' list='$ROT_LIST'"
+        exit 1
+    fi
+    INNER_NAME=$("$CLI" -c "$TMPX" --no-daemon export rotB | \
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["profile"]["name"])')
+    if [ "$INNER_NAME" != "rotB" ]; then
+        echo "FAIL: exported inner profile.name stale: '$INNER_NAME' (expected rotB)"
+        exit 1
+    fi
+    echo "CLI profil adı senkronu + list/show biçim paritesi ✓"
+    rm -f "$TMPX"
+
     # ── AJ-H: liveness IPC-first (canlı daemon, PID dosyası YOK) ──────────────
     # `status` komutu canlılığı YALNIZCA PID dosyasından türetiyordu ve IPC
     # sorgusunu yalnız "running" denildiğinde yapıyordu.  PID dosyası
@@ -692,26 +720,26 @@ PY
     OUT=$("$CLI" -c "$TMPD1" --no-daemon diff d2 "$TMPDMULTI" 2>&1)
     RC=$?
     set -e
-    if [ $RC -ne 1 ] || ! echo "$OUT" | grep -q "2 profiles"; then
-        echo "FAIL: diff accepted multi-profile wrapper (rc=$RC): $OUT"
+    if [ $RC -ne 2 ] || ! echo "$OUT" | grep -q "2 profiles"; then
+        echo "FAIL: diff accepted multi-profile wrapper (rc=$RC, want source-error 2): $OUT"
         exit 1
     fi
     set +e
     OUT=$("$CLI" -c "$TMPD1" --no-daemon diff d2 "$TMPDSTREAM2" 2>&1)
     RC=$?
     set -e
-    if [ $RC -ne 1 ] || ! echo "$OUT" | grep -q "2 profile lines"; then
-        echo "FAIL: diff accepted multi-profile line stream (rc=$RC): $OUT"
+    if [ $RC -ne 2 ] || ! echo "$OUT" | grep -q "2 profile lines"; then
+        echo "FAIL: diff accepted multi-profile line stream (rc=$RC, want source-error 2): $OUT"
         exit 1
     fi
     echo "CLI diff format kapısı: obje/wrapper/array + çoklu-red ✓"
-    # hatalı kaynak: yok + dosya değil → rc 1, config'e dokunulmaz
+    # hatalı kaynak: yok + dosya değil → rc 2 (kaynak hatası), config'e dokunulmaz
     set +e
     OUT=$("$CLI" -c "$TMPD1" --no-daemon diff d1 "no-such-name-zzz" 2>&1)
     RC=$?
     set -e
-    if [ $RC -ne 1 ] || echo "$OUT" | grep -q "no differences"; then
-        echo "FAIL: diff with nonexistent source (rc=$RC): $OUT"
+    if [ $RC -ne 2 ] || echo "$OUT" | grep -q "no differences"; then
+        echo "FAIL: diff with nonexistent source (rc=$RC, want 2): $OUT"
         exit 1
     fi
     echo "CLI diff kapısı: özdeş/dosya-gidiş-geliş/eksik-kaynak ✓"

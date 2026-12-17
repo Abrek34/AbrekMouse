@@ -940,7 +940,10 @@ void on_daemon_reload(GtkButton*, gpointer user_data) {
     auto* S = static_cast<AppState*>(user_data);
     // Prefer IPC reload (works without signal permissions); fall back to SIGHUP.
     std::string ipc_resp = daemon_ipc_query("reload");
-    if (!ipc_resp.empty() && ipc_resp.find("ok") != std::string::npos) {
+    // Match the actual success field, not any message containing "ok" — a
+    // rejection like {"ok":false,"message":"...not ok..."} must fall through
+    // to the SIGHUP path instead of claiming the daemon reloaded.
+    if (!ipc_resp.empty() && ipc_resp.find("\"ok\":true") != std::string::npos) {
         set_status(S, tr("Daemon reloaded (IPC)."));
         update_daemon_status(S);
         return;

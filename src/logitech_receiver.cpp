@@ -93,6 +93,15 @@ bool is_known_non_hidpp_receiver(unsigned int product_id) {
     return false;
 }
 
+bool is_logitech_receiver_product(unsigned int product_id) {
+    return receiver_for(product_id) != nullptr;
+}
+
+int logitech_receiver_max_paired_devices(unsigned int product_id) {
+    const receiver_spec* spec = receiver_for(product_id);
+    return spec ? spec->slots : 0;
+}
+
 std::vector<logitech_receiver_info>
 discover_logitech_receivers(const std::string& sysfs_root) {
     std::vector<logitech_receiver_info> result;

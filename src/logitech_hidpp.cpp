@@ -1129,14 +1129,20 @@ std::optional<hidpp_very_long_packet> HidppTransport::send_very_long(
 std::optional<std::vector<uint8_t>> HidppTransport::read_register(
     uint16_t register_id, const uint8_t* params, size_t param_len,
     std::chrono::milliseconds timeout, uint8_t target_device_index) {
+    const uint8_t target = target_device_index != 0xFF
+        ? target_device_index : device_index_.load(std::memory_order_relaxed);
+    return read_register_at(target, register_id, params, param_len, timeout);
+}
+
+std::optional<std::vector<uint8_t>> HidppTransport::read_register_at(
+    uint8_t target, uint16_t register_id, const uint8_t* params,
+    size_t param_len, std::chrono::milliseconds timeout) {
     // HID++ 1.0 encodes reads as 0x81RR, where RR is the register address.
     // This is deliberately separate from HID++ 2.0 feature requests: byte 3
     // contains the register/sub-register byte, not a function/software-id
     // nibble pair.
     if (register_id > 0x02FF || param_len > 3) return std::nullopt;
     std::lock_guard lock(request_mutex_);
-    const uint8_t target = target_device_index != 0xFF
-        ? target_device_index : device_index_.load(std::memory_order_relaxed);
     const uint16_t request_id = static_cast<uint16_t>(0x8100 | register_id);
     std::array<uint8_t, 7> request{};
     request[0] = 0x10;
@@ -1350,7 +1356,8 @@ std::vector<hidpp_notification> HidppTransport::drain_notifications(
     return notifications;
 }
 
-std::vector<hidpp_feature_metadata> HidppTransport::get_feature_metadata(uint8_t target_device_index) {
+std::vector<hidpp_feature_metadata> HidppTransport::get_feature_metadata(
+    uint8_t target_device_index, std::chrono::milliseconds root_timeout) {
     const uint8_t target = target_device_index != 0xFF
         ? target_device_index
         : device_index_.load(std::memory_order_relaxed);
@@ -1370,7 +1377,7 @@ std::vector<hidpp_feature_metadata> HidppTransport::get_feature_metadata(uint8_t
     // and the HID++ hardware panel would report "no HID++" on those mice.
     const uint8_t feature_id[3] = {0x00, 0x01, 0x00};
     auto fs = send_feature_request(0, 0x00, feature_id, sizeof(feature_id),
-                                   std::chrono::milliseconds(900), target);
+                                   root_timeout, target);
     if (!fs || fs->empty() || (*fs)[0] == 0) return features;
 
     const uint8_t feature_set_index = (*fs)[0];
@@ -1435,7 +1442,8 @@ std::vector<hidpp_feature_metadata> HidppTransport::get_feature_metadata(uint8_t
     return features;
 }
 
-std::vector<std::pair<uint16_t, uint8_t>> HidppTransport::get_feature_set(uint8_t target_device_index) {
+std::vector<std::pair<uint16_t, uint8_t>> HidppTransport::get_feature_set(
+    uint8_t target_device_index, std::chrono::milliseconds root_timeout) {
     const uint8_t target = target_device_index != 0xFF
         ? target_device_index
         : device_index_.load(std::memory_order_relaxed);
@@ -1444,7 +1452,7 @@ std::vector<std::pair<uint16_t, uint8_t>> HidppTransport::get_feature_set(uint8_
         const auto it = feature_sets_.find(target);
         if (it != feature_sets_.end()) return it->second;
     }
-    const auto metadata = get_feature_metadata(target);
+    const auto metadata = get_feature_metadata(target, root_timeout);
     std::vector<std::pair<uint16_t, uint8_t>> features;
     features.reserve(metadata.size());
     for (const auto& item : metadata)
@@ -1744,9 +1752,9 @@ std::vector<hidpp_pairing_slot> HidppTransport::get_pairing_info(uint8_t target_
     // table, but never probe unknown products.
     if (!bolt) {
         const uint8_t info_subregister = 0x03;
-        if (auto receiver_info = read_register(
-                0x02B5, &info_subregister, 1,
-                std::chrono::milliseconds(900), 0xFF);
+        if (auto receiver_info = read_register_at(
+                0xFF, 0x02B5, &info_subregister, 1,
+                std::chrono::milliseconds(900));
             receiver_info && receiver_info->size() >= 7 &&
             (*receiver_info)[6] >= 1 && (*receiver_info)[6] <= 6)
             count = (*receiver_info)[6];
@@ -1760,8 +1768,8 @@ std::vector<hidpp_pairing_slot> HidppTransport::get_pairing_info(uint8_t target_
         const uint8_t subregister = bolt
             ? static_cast<uint8_t>(0x50 + slot)
             : static_cast<uint8_t>(0x20 + slot - 1);
-        auto payload = read_register(0x02B5, &subregister, 1,
-                                     std::chrono::milliseconds(900), 0xFF);
+        auto payload = read_register_at(0xFF, 0x02B5, &subregister, 1,
+                                     std::chrono::milliseconds(900));
         if (!payload) {
             if (++pairing_timeouts >= kIdentifyTimeoutStreak) break;
             continue;
@@ -1771,9 +1779,9 @@ std::vector<hidpp_pairing_slot> HidppTransport::get_pairing_info(uint8_t target_
             if (!bolt && parsed->occupied) {
                 const uint8_t name_subregister =
                     static_cast<uint8_t>(0x40 + slot - 1);
-                if (auto name_payload = read_register(
-                        0x02B5, &name_subregister, 1,
-                        std::chrono::milliseconds(900), 0xFF);
+                if (auto name_payload = read_register_at(
+                        0xFF, 0x02B5, &name_subregister, 1,
+                        std::chrono::milliseconds(900));
                     name_payload && name_payload->size() >= 2) {
                     const size_t length = std::min<size_t>(
                         (*name_payload)[1], name_payload->size() - 2);
@@ -1782,9 +1790,9 @@ std::vector<hidpp_pairing_slot> HidppTransport::get_pairing_info(uint8_t target_
                 }
                 const uint8_t serial_subregister =
                     static_cast<uint8_t>(0x30 + slot - 1);
-                if (auto serial_payload = read_register(
-                        0x02B5, &serial_subregister, 1,
-                        std::chrono::milliseconds(900), 0xFF);
+                if (auto serial_payload = read_register_at(
+                        0xFF, 0x02B5, &serial_subregister, 1,
+                        std::chrono::milliseconds(900));
                     serial_payload && serial_payload->size() >= 5)
                     parsed->serial = bytes_to_hex(
                         serial_payload->data() + 1, 4);
@@ -2487,14 +2495,14 @@ namespace {
 
 // Identify a single device index on a hidraw node into a populated
 // hidpp_device, or std::nullopt if that index is not a HID++ 2.0 device.
-std::optional<hidpp_device> identify_hidpp20_target(HidppTransport& transport,
-                                                   const std::string& hidraw_path,
-                                                   uint8_t target) {
+std::optional<hidpp_device> identify_hidpp20_target(
+    HidppTransport& transport, const std::string& hidraw_path, uint8_t target,
+    std::chrono::milliseconds root_timeout = std::chrono::milliseconds(900)) {
     transport.set_device_index(target);
     // T49-02: pass the explicit target so the capability probe, the feature
     // set cache key and get_device_info all agree on the same node even if
     // device_index_ drifts mid-identification.
-    auto features = transport.get_feature_set(target);
+    auto features = transport.get_feature_set(target, root_timeout);
     if (features.empty()) return std::nullopt;
     auto info = transport.get_device_info(target);
     if (!info) return std::nullopt;
@@ -2554,11 +2562,28 @@ std::vector<hidpp_device> identify_logitech_devices(const std::string& hidraw_pa
     // dead node).
     static constexpr uint8_t candidates[] = {0xFF, 0x00, 0x01, 0x02, 0x03,
                                              0x04, 0x05, 0x06};
+    const int known_slots =
+        logitech_receiver_max_paired_devices(transport.product_id());
     const auto sweep_deadline =
         std::chrono::steady_clock::now() + kIdentifyBudget;
     for (uint8_t candidate : candidates) {
         if (std::chrono::steady_clock::now() >= sweep_deadline) break;
-        auto device = identify_hidpp20_target(transport, hidraw_path, candidate);
+        // Known receivers advertise a fixed slot count; skip impossible
+        // paired targets instead of burning a full timeout per empty slot.
+        if (candidate >= 1 && candidate <= 6 && known_slots > 0 &&
+            candidate > known_slots)
+            continue;
+        // A sleeping wireless mouse can take >900 ms (observed up to ~1.4 s)
+        // to answer the first ROOT.GetFeature request; a wired target answers
+        // immediately.  Give the first paired target a generous wake timeout
+        // until one HID++ 2.0 device is found, then use the normal timeout on
+        // the remaining slots (the receiver link is awake by then).
+        const auto root_timeout = (candidate >= 1 && candidate <= 6 &&
+                                   out.empty())
+            ? std::chrono::milliseconds(3000)
+            : std::chrono::milliseconds(900);
+        auto device = identify_hidpp20_target(transport, hidraw_path, candidate,
+                                              root_timeout);
         if (!device) continue;
         const bool duplicate = std::any_of(
             out.begin(), out.end(), [&device](const hidpp_device& d) {

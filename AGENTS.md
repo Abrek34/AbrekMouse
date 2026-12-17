@@ -167,7 +167,7 @@ there is no call site. Measured, not inferred.
 | `cli/main.cpp` | gate 6 `run_cli_sanitized.sh` | **yes** |
 | `tests/test_accel.cpp` | `run_tests_asan.sh` (separate) | ⛔ **no** |
 
-So the 34 417 assertions run **without** sanitizers in the canonical pipeline.
+So the 34 465 assertions run **without** sanitizers in the canonical pipeline.
 CI's `sanitizers` job does run them, but that is a **different workflow**, not one
 of the seven local gates — so a green local run is not a sanitized local run. If
 you change `test_accel.cpp` or any header it includes, run
@@ -378,8 +378,8 @@ Test file: `tests/test_accel.cpp`
 - No external dependencies (standard C++20 + project headers)
 - Each `SECTION()` is an independent test group
 - Assertions use `EXPECT` / `EXPECT_NEAR` macros
-- 153 `test_` functions / 225 `SECTION` groups, 34421 runtime assertions (the
-  runner's own count; the source has 1653 `EXPECT` call sites — `#define` lines
+- 155 `test_` functions / 228 `SECTION` groups, 34465 runtime assertions (the
+  runner's own count; the source has 1697 `EXPECT` call sites — `#define` lines
   excluded, loops multiply them)
   covering: algorithms, JSON round-trips,
   file I/O, input validation, multi-profile round-trip, atomic write, IPC JSON,
@@ -495,7 +495,7 @@ together — CHANGELOG documents the same three-way sync.
 | `include/rawaccel.hpp` | Modifier + EMA smoother engine |
 | `include/rawaccel-base.hpp` | Core types, structs, RAWACCEL_VERSION |
 | `include/config.hpp` | Config structs |
-| `include/logitech_hidpp.hpp` | HID++ protocol + `HidppTransport` (hidraw I/O) with the `hidpp_io_backend` byte-level test seam, and, beside it, the `hidpp_hw_sync` / `hidpp_hw_job` / `hidpp_hw_enqueue` / `hidpp_hw_take` / `hidpp_hw_plan_job` write-dedup queue. The queue is **owned by the daemon**, not here: `drain_hidpp_writes()` in `daemon/daemon.cpp` is the only consumer and takes **no** daemon mutex (leaf-lock contract), so the 5.8 s worst-case USB round-trip cannot stall the motion loop |
+| `include/logitech_hidpp.hpp` | HID++ protocol + `HidppTransport` (hidraw I/O) with the `hidpp_io_backend` byte-level test seam, the `hidpp_device_id_matches()` device_id ↔ HID++ identity helper, and, beside it, the `hidpp_hw_sync` / `hidpp_hw_job` / `hidpp_hw_enqueue` / `hidpp_hw_take` / `hidpp_hw_plan_job` write-dedup queue. The queue is **owned by the daemon**, not here: `drain_hidpp_writes()` in `daemon/daemon.cpp` is the only consumer, takes no daemon mutex and only the leaf `hidpp_wq_mu_` around the dequeue, so the 5.8 s worst-case USB round-trip cannot stall the motion loop |
 | `include/presets.hpp` | Built-in game/FPS presets — single source shared by CLI `create-preset` and GUI "New Profile" preset dropdown |
 | `src/config.cpp` | JSON serialization (nlohmann/json) |
 | `daemon/daemon.cpp` | evdev/uinput implementation, hot-plug |
@@ -513,7 +513,7 @@ together — CHANGELOG documents the same three-way sync.
 | `installer/main.cpp` | `rawaccel-installer` GTK4 setup assistant: status, pkexec-backed setup.sh run, streamed log, pacman db-lock preflight/repair, clipboard log export. Source-tree bootstrap only; not installed system-wide |
 | `installer/log_scan.hpp` | Failure-marker and pacman-lock scan used by the installer; failure detection keys only on setup.sh's `✗` prefix (never the success word `EKSİKSİZ`) |
 | `install-gui.sh` | Builds/runs `rawaccel-installer` from the checkout; `--detect`/`--print-command` work without a display |
-| `tests/test_accel.cpp` | Unit + integration tests (153 functions / 225 `SECTION` groups, 34421 runtime assertions) |
+| `tests/test_accel.cpp` | Unit + integration tests (155 functions / 228 `SECTION` groups, 34465 runtime assertions) |
 | `tests/fuzz_config.cpp` | libFuzzer harness — config JSON parsing |
 | `tests/fuzz_accel.cpp` | libFuzzer harness — acceleration pipeline |
 | `tests/run_fuzz.sh` | Fuzz test runner (both harnesses) |
@@ -522,7 +522,7 @@ together — CHANGELOG documents the same three-way sync.
 | `tests/run_e2e.sh` | E2E runner (root): builds harness, SIGSTOP/SIGCONT-sensitive system-daemon isolation, runs both phases, propagates 0/1/77 |
 | `tests/run_tests_asan.sh` | Unit test runner under ASan + UBSan |
 | `tests/run_installer_smoke.sh` | Builds `rawaccel-installer` and checks its headless contract (`--detect`, `--print-command`, invalid-source rejection) plus the `✗`-only log-marker scan; exits 77 without GTK4 |
-| `tests/hidpp_transport_test.cpp` | HID++ protocol-layer tests over the injected byte backend: feature discovery, request/response matching, notification stash, error frames, dead-endpoint fast-fail, O31-H1 sector budget (31 assertions) |
+| `tests/hidpp_transport_test.cpp` | HID++ protocol-layer tests over the injected byte backend: feature discovery, request/response matching, notification stash, error frames, dead-endpoint fast-fail, O31-H1 sector budget, pairing receiver target (64 assertions) |
 | `tests/fake_ipc_server.cpp` | Deterministic fake daemon IPC server for the CLI liveness gate: answers `status` on a live socket while no PID file exists |
 | `tests/run_cli_sanitized.sh` | Runs `cli/main.cpp` under ASan + UBSan over 34 real commands (8 presets, profile CRUD, JSON round-trip, config-path rejections); each command asserts its own expected output marker, so an arg rename can't silently turn the gate into 34 no-ops. Exit 0/1/77 |
 | `tests/oracle/` | Differential oracle: `run_oracle.sh`, grid `oracle_cases.hpp`, local side `local.cpp`, official-ref side `reference.cpp`, `ref/` (vendored MIT), `known_deviations.txt` |
@@ -545,11 +545,14 @@ compute sample staleness). Design keeps the hot path lock-free:
 
 - **Writer** — `flush_motion()` (loop thread): relaxed stores to the six doubles, then an
   atomic release-bump of `telem_samples`. No allocation, no extra syscall.
-- **Reader** — `status_json()` (IPC thread, under `devices_mutex_`): seqlock-style — load
-  `telem_samples`, copy the six doubles, reload the counter; a match means a consistent
-  sample, otherwise bounded retry (fields omitted via `telem_ok=false` if it never stabilizes).
-- **Movability** — `telem_samples` is `std::unique_ptr<std::atomic<uint64_t>>` (T30 fix) so
-  `mouse_device` stays movable for the `devices_` vector (copy/move ops in `daemon.cpp`).
+- **Reader** — `status_json()` (IPC thread): copies the `std::shared_ptr<telemetry_state>`
+  under `devices_mutex_`, then runs the bounded seqlock retry (64 spins) on the atomics
+  **after releasing** `devices_mutex_` (T38-HOT05); load `samples`, copy the six doubles,
+  reload `samples`; a match means a consistent sample, otherwise fields are omitted via
+  `telem_ok=false`.
+- **Movability** — the telemetry block is a `std::shared_ptr<telemetry_state>` (T30/O31-D1)
+  so `mouse_device` stays movable for the `devices_` vector AND the IPC thread keeps it
+  alive after the device is erased from `devices_`.
 - **Semantics** — `telem_in_ips` = euclidean |(dx,dy)| of the RAW (pre-rotation,
   pre-weight, pre-smoothing) deltas · dpi_factor / dt.  This matches the
   modifier's internal speed ONLY for euclidean mode + domain_weights 1 + snap 0
@@ -659,7 +662,13 @@ compute sample staleness). Design keeps the hot path lock-free:
   `decay_rate` floor added `test_natural_decay_rate_floor()` — 12
   assertions, 34405 → 34417 — and the numbers above were re-measured, not
   retyped. The L02-15 domain-weight guard then added 4 assertions
-  (34417 → 34421, 224 → 225 sections); those numbers are current above.)
+  (34417 → 34421, 224 → 225 sections). Two device-matching/name-sync
+  regressions then added `test_hidpp_device_id_matches()` and
+  `test_profile_inner_name_sync()` plus the `hw_sync` DPI sentinel section
+  (34421 → 34456, 225 → 228 sections). Real wireless serial-format and
+  receiver-node regressions then added 9 assertions (34456 → 34465) and the
+  pairing-target regression raised the HID++ protocol suite from 31 to 64
+  assertions; those numbers are current above.)
 - **`apply_profile()` pushes HID++ polling-rate/DPI only when the value changed**
   (O31-D1): `set_polling_rate()` + `set_dpi()` are USB round-trips that run on the
   motion loop thread while it holds `devices_mutex_` AND `hidpp_devs_mutex_`.
@@ -693,13 +702,13 @@ compute sample staleness). Design keeps the hot path lock-free:
   onto `hidpp_thread_`") is obsolete. One wording note, because the sentence
   this note replaced **overclaimed and contradicted itself two lines later**:
   it said the drain "holds **no lock at all**", while `drain_hidpp_writes()`
-  (`daemon/daemon.cpp:1736-1783`, 48 lines) takes **exactly one** lock —
-  `hidpp_wq_mu_` at `:1740` — and `devices_mutex_` / `hidpp_devs_mutex_` are
+  (now `daemon/daemon.cpp:1909-1956`) takes **exactly one** lock —
+  `hidpp_wq_mu_` at `:1913` — and `devices_mutex_` / `hidpp_devs_mutex_` are
   never taken (AJ3 P104-B-1, measured 29 Sep 2026). The load-bearing half is
   still exactly true and is what the second half of that paragraph said:
   **no daemon mutex, and the single leaf lock is scoped to the dequeue only**
-  (`:1740-1743`), so the blocking writes at `:1756` (`set_polling_rate`) and
-  `:1766` (`set_dpi`) run unlocked. "No lock at all" was the wrong way to say
+  (`:1913-1922`), so the blocking writes at `:1929` (`set_polling_rate`) and
+  `:1939` (`set_dpi`) run unlocked. "No lock at all" was the wrong way to say
   it — the same overclaim class as the `byte-identical` wording corrected in
   the config-path section below.
   onto `hidpp_thread_`") is obsolete. `apply_profile()` plans, marks the
@@ -721,11 +730,11 @@ compute sample staleness). Design keeps the hot path lock-free:
   - **The drain holds no daemon mutex, and its single lock is scoped to the
     dequeue only** (measured 29 Sep 2026, AJ3 P104-B-1 — this sentence used to
     read "holds **no lock at all**", which was **false and contradicted itself
-    two lines later**). `drain_hidpp_writes()` (`daemon/daemon.cpp:1736-1783`,
-    48 lines) takes **exactly one** lock: `hidpp_wq_mu_` at `:1740`, whose scope
-    is `:1740-1743` — the `hidpp_hw_take()` dequeue and nothing else.
+    two lines later**). `drain_hidpp_writes()` (`daemon/daemon.cpp:1909-1956`)
+    takes **exactly one** lock: `hidpp_wq_mu_` at `:1913`, whose scope is
+    `:1913-1922` — the `hidpp_hw_take()` dequeue and nothing else.
     `devices_mutex_` and `hidpp_devs_mutex_` are **never** taken, and the two
-    blocking writes (`set_polling_rate` at `:1756`, `set_dpi` at `:1766`) run
+    blocking writes (`set_polling_rate` at `:1929`, `set_dpi` at `:1939`) run
     **unlocked**, so the 5.8 s stall no longer blocks the motion loop.
     `hidpp_wq_mu_` is a LEAF mutex: never taken under a daemon mutex, never
     held across a blocking write.
@@ -786,7 +795,7 @@ compute sample staleness). Design keeps the hot path lock-free:
 - **Input validation**: `sanitize_device_profile()` clamps DPI (1–32 000), polling rate (125–8 000 Hz), rotation (0–360°), snap (0–45°), output DPI (0 = no output-DPI normalization sentinel, else 1–32 000), speed_max ≥ speed_min, accel_args fields (acceleration, scale, exponent_power ≥ 1e-4, offsets ≥ 0, limit ≥ 0, sync_speed ≥ 1e-4, smooth ≥ 0, motivity/gamma ≥ 0, cap ≥ 0; `decay_rate` ≥ 0 and — in natural mode — 0 or ≥ 1e-4: the internal coefficient is `decay_rate/|limit-1|` and the GAIN branch's cancellation flips the gain negative below that floor, which inverts the axis; the CLI's `set-param` domain mirrors the same floor. This floor does not bound effective speed: `domain_weights` can still shrink x, so the production `accel_union` dispatch additionally returns 1.0 when `accel*x < 1e-9`, preventing both negative dips and positive spikes at tiny x), domain/range weights 0..1e6 (P86 ceiling; absurd magnitudes like 1e300 can't push accel-LUT lookups past representable indices), smooth halflifes ≥ 0, LUT `length` 0..max capacity — called on every JSON load
 - **Systemd hardening**: `NoNewPrivileges`, `MemoryDenyWriteExecute`, `RestrictNamespaces`, `RestrictAddressFamilies=AF_UNIX`, `ProtectKernelModules/Tunables/ControlGroups`, `LockPersonality`, `RestrictRealtime` (netlink açıkça yok: daemon hot-plug için udev/netlink DEĞİL inotify kullanıyor — `daemon.cpp` `inotify_init1`)
 - **Verbose log**: `daemon -v` shows device open/uinput creation details; `-f text|json` selects the log format (one JSON object per line when `json`)
-- **uinput_write error handling**: all `libevdev_uinput_write_event()` calls are wrapped by `uinput_write()` which checks the return value and marks the device as disconnected on failure
+- **uinput_write error handling**: all virtual-device writes go through `uinput_write_retry()` (batched via `write_batch::flush()`) or `uinput_write_retry_ev()` (single-event raw/overflow paths); they absorb `EAGAIN` with bounded retry, report dropped tails through the caller's report hook, and mark the device disconnected on hard failure. No direct `libevdev_uinput_write_event()` call sites remain
 - **SYN_DROPPED handling**: when kernel reports `SYN_DROPPED` (event buffer overflow), a `syn_dropped` flag is set; ALL subsequent events (motion, buttons, etc.) are discarded until the next `SYN_REPORT` clears the flag — per the Linux input protocol, events between SYN_DROPPED and SYN_REPORT are unreliable
 - **IPC reload command**: `"reload\n"` via Unix socket schedules config reload (alternative to SIGHUP); GUI prefers IPC then falls back to SIGHUP
 - **NaN sanitization**: `sanitize_accel_args()` and `sanitize_profile()` replace all NaN/Inf double fields (including `output_dpi`) with safe defaults before range-clamping (NaN silently passes `<`/`>` comparisons)
@@ -819,7 +828,7 @@ compute sample staleness). Design keeps the hot path lock-free:
 - **Pre-computed dpi_factor**: `mouse_device::dpi_factor` is computed once in `apply_profile()` instead of dividing on every mouse event — eliminates a floating-point division from the hot path
 - **Overflow-safe, fast magnitude**: `magnitude()` uses the factored form `M·sqrt(1+(m/M)²)` with `M=max(|x|,|y|)` instead of `sqrt(x*x+y*y)` — still prevents intermediate overflow/underflow for extreme deltas, but avoids `std::hypot`'s ~2.5 ns cost on every whole-axis frame. Non-finite/NaN inputs fall back to `std::hypot` so its exact IEEE behaviour is preserved; ordinary finite results differ by at most 2 ULP, far inside the 1e-9 pipeline tolerance. `simd::magnitude` delegates to the same implementation instead of duplicating it.
 - **Unified clock source**: both `now_ms()` and `now_ns()` use `CLOCK_MONOTONIC_RAW` — eliminates drift between timing sources and reduces the per-event `clock_gettime` read count from 3 to 2 (start + end; P100)
-- **P93-BATCH output (PERF, hot path)**: `process_device()` accumulates a whole frame — motion REL, any queued non-motion events, and the closing SYN_REPORT — in a small stack `write_batch` (`daemon/daemon.cpp`) and submits it in a SINGLE `write()` syscall at the real SYN_REPORT. Kernel uinput injects every `input_event` found in the write buffer, so the event stream is byte-identical to the old one-syscall-per-event path while collapsing (typically 3+) writes into 1. Zero-valued axes are skipped; a full buffer forces an early flush (nothing is dropped); overflow beyond 16 events flushes in place preserving order; non-SYN subtypes (SYN_MT_REPORT…) and raw-passthrough REL stay 1:1 per-event (libinput-feel contract, RAC-5). `flush_motion` still reads start/end (2 × `clock_gettime`, vDSO) plus 1 batched write; with batched evdev reads (below) the canonical hot-path cost per motion frame is small constant: 1 `read()` + 1 `write()` + 2×`clock_gettime`.
+- **P93-BATCH output (PERF, hot path)**: `process_device()` accumulates a whole frame — motion REL, any queued non-motion events, and the closing SYN_REPORT — in a small stack `write_batch` (`daemon/daemon.cpp`) and submits it in a SINGLE `write()` syscall at the real SYN_REPORT. Kernel uinput injects every `input_event` found in the write buffer, so the event stream is byte-identical to the old one-syscall-per-event path while collapsing (typically 3+) writes into 1. Zero-valued axes are skipped; a full output buffer forces an early flush (nothing is dropped); when the per-frame deferred non-motion queue is full (>16 events) the incoming event is dropped and counted/logged (throttled) rather than flushing the queue early, because an early flush splits the frame and reorders events (D26-N4); non-SYN subtypes (SYN_MT_REPORT…) and raw-passthrough REL stay 1:1 per-event (libinput-feel contract, RAC-5). `flush_motion` still reads start/end (2 × `clock_gettime`, vDSO) plus 1 batched write; with batched evdev reads (below) the canonical hot-path cost per motion frame is small constant: 1 `read()` + 1 `write()` + 2×`clock_gettime`.
 - **Batched evdev reads (PERF, hot path)**: `process_device()` reads up to 32 `input_event`s per `read()` into `read_batch` instead of one struct per syscall — a typical 3-event frame (REL_X, REL_Y, SYN) costs 1 read syscall. Short/torn reads are handled as before (misaligned stream → log + drop the tail); EAGAIN/EINTR/error semantics unchanged.
 - **exp2-based EMA (PERF, hot path, P0)**: the per-event `std::pow(base, time)` of the input/scale/output smoothers (2 or 4 calls per smooth, ~60–100 ns each) was the dominant smoothing cost. `init_coeff` now precomputes `log2(base)` once (two extra doubles per smoother) and each `smooth()` evaluates `exp2(log2(base) * time)` — the same result to ~1 ULP with a fraction of the cost. `exp2(-inf * t) == 0` for t>0 reproduces `pow(0, t) == 0` exactly, and `time == 0` gives `exp2(0) == 1` → coefficient 0, matching the old `pow(c, 0) == 1`. The branchless form also keeps the inlined smoother small for GCC's inline budget (a guarded ternary variant made GCC outline `std::visit`'s `__do_visit` as an `.isra.0` call in the non-smoothing apply path). Measured: power-dual+4ema ≈553 → ≈390 ns/event.
 - **Subnormal EMA flush (PERF, hot path, critical)**: the linear smoother multiplies its trend accumulators by `trendDampening` every event. At constant speed (or after the mouse stops) they decay below `DBL_MIN` and become subnormal; from then on every multiply/add pays an x86 microcode assist. Measured on the benchmark's steady 1 ms input: the input-smoothing stage alone went from ≈244 to ≈54 ns/event, and the full `power-dual+4ema` profile from ≈285 to ≈99 ns/event. `flush_subnormal()` now maps any accumulator magnitude below `DBL_MIN` to exact 0 after each update, which is the limiting value anyway (≤2.2e-308). A regression assertion in `test_ema_long_sequence_stability` requires the state to be non-subnormal after 100K constant and 100K stopped samples.

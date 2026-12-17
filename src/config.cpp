@@ -381,7 +381,13 @@ static json device_profile_to_json(const device_profile& dp) {
     j["dpi"]        = dp.dev_cfg.dpi;
     j["polling_rate"] = dp.dev_cfg.polling_rate;
     j["disable"]    = dp.dev_cfg.disable;
-    j["profile"]    = profile_to_json_obj(dp.prof);
+    json prof_json = profile_to_json_obj(dp.prof);
+    // Keep the inner profile.name equal to the device_profile's canonical
+    // outer name.  CLI/GUI rename/duplicate/save-as only update dp.name, so
+    // without this the serialized JSON carried a stale inner "default".
+    if (!dp.name.empty())
+        prof_json["name"] = dp.name;
+    j["profile"]    = std::move(prof_json);
     // CFG-1: stamp the schema version on every exported profile JSON.
     // Previously profile exports carried NO version, so import had to guess:
     // treating them as legacy re-scaled already-migrated lookup+gain y values
@@ -735,7 +741,17 @@ static std::string json_get_string_limited(const json& v,
                                            size_t maxlen) {
     if (!v.is_string()) return fallback;
     auto s = v.get<std::string>();
-    if (s.size() > maxlen) s.resize(maxlen);
+    if (s.size() > maxlen) {
+        // Truncate on a UTF-8 code-point boundary: if byte `maxlen` is a
+        // continuation byte, back up to the lead byte of the split character
+        // and drop the whole partial sequence.  Slicing mid-character wrote
+        // invalid UTF-8 into the config on the next save (T43-14).
+        size_t n = maxlen;
+        while (n > 0 &&
+               (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80)
+            --n;
+        s.resize(n);
+    }
     return s;
 }
 
@@ -781,6 +797,13 @@ static device_profile device_profile_from_json(const json& j) {
         dp.dev_cfg.disable = bool_from_json_lenient(j["disable"], dp.dev_cfg.disable);
     if (j.contains("profile") && j["profile"].is_object())
         dp.prof = profile_from_json_obj(j["profile"]);
+    // Outer `name` is the daemon/GUI/CLI-visible identity; mirror it into the
+    // inner profile.name so both representations agree after a load even if
+    // the file (or an older export) carried a stale inner name.
+    if (!dp.name.empty()) {
+        std::strncpy(dp.prof.name, dp.name.c_str(), MAX_NAME_LEN);
+        dp.prof.name[MAX_NAME_LEN] = '\0';
+    }
     // Clamp to safe ranges after loading
     sanitize_device_config(dp.dev_cfg);
     sanitize_profile(dp.prof);
