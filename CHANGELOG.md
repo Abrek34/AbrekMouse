@@ -6,6 +6,42 @@ The canonical version string lives in `include/rawaccel-base.hpp`
 (`RAWACCEL_VERSION`) and must stay in sync with `CMakeLists.txt` and
 `packaging/PKGBUILD` — bump all three together.
 
+## [1.2.11] — 2026-12-17
+
+### Fixed — kablosuz Logitech HID++ uyumluluğu
+
+- **Kablosuz fare HID++ eşleşmesi ve telemetrisi.** evdev seri numarası
+  (`d2-b0-fe-8c`) ile HID++ `DeviceInfo` seri numarası (`D2B0FE8C`) arasındaki
+  büyük/küçük harf ve ayırıcı farkı normalize edilerek batarya/DPI telemetrisi
+  ve yapılandırma yazımı kablosuz farelerde de çalışır hale getirildi.
+- **Receiver/cihaz hidraw düğümü çiftlenmesi.** Aynı kablosuz fareyi sunan
+  receiver arayüzü (`046d:c54d`) ile cihaza özel düğüm (`046d:40a9`) tek
+  cihaz olarak birleştirilir; daemon cihaza özel düğümü tercih eder, yinelenen
+  batarya/DPI sorgusu ve log üretmez.
+- **Receiver pairing kaydı hedefi.** `get_pairing_info()` receiver kayıtlarını
+  artık mevcut cihaz indeksine değil açıkça `0xFF` hedefine okur; CLI pairing
+  slotları kablosuz fare bağlıyken dolu görünür.
+- **Uyuyan kablosuz fare zaman aşımı.** İlk HID++ yanıtı >900 ms sürebilen
+  kablosuz fareler için ilk eşleşmiş hedefe 3000 ms uyandırma süresi verilir
+  ve bilinen receiver slot sayısı dışındaki adaylar taranmaz; ilk algılama
+  güvenilir ve daha hızlıdır.
+
+### Fixed — denetim / kararlılık
+
+- **CLI / config:** profil adı dışa aktarımda iç `profile.name` ile senkron
+  tutulur, UTF-8 kesme karakter sınırında yapılır, `list`/`show` biçim paritesi
+  korunur, `diff` kaynak hatasını `2` ile ayırır, `monitor` geçici bozuk
+  yanıtta çökmez, `duplicate` `match_app` çakışmasını uyarır.
+- **Daemon / GUI:** IPC reload yanıtı gerçek `"ok":true` alanına göre
+  değerlendirilir, çift `stop()` güvenli hale getirilir, config yolu yarışı
+  giderilir, eşleşmeyen odakta cihaz kimlik profiline döner, HID++ yazma
+  sahipliği `shared_ptr` ile korunur, IPC hata yollarında meşgul döngü
+  engellenir.
+- **HID++:** JSON UTF-8 doğrulaması sıkılaştırıldı; özellik meta verisi ve
+  hedef bazlı istek yolları sağlamlaştırıldı.
+- **Testler:** kablosuz seri biçimi, receiver düğümü tercihi ve pairing hedefi
+  için regresyon assertion'ları eklendi (test sayıları `AGENTS.md` içinde).
+
 ## [Unreleased]
 
 ### Fixed — GUI & KWin Wayland & Logitech HID++ (Round-23)

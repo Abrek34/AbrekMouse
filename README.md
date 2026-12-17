@@ -2,7 +2,7 @@
 
 A Linux port of [Windows Raw Accel](https://github.com/a1xd/rawaccel), using the same acceleration algorithms.
 
-> **Current state: v1.2.10** — native Logitech HID++ hardware controls for DPI,
+> **Current state: v1.2.11** — native Logitech HID++ hardware controls for DPI,
 > report rate, and sensor lift-off distance. Release notes: see
 > [CHANGELOG.md](CHANGELOG.md).
 >
@@ -167,7 +167,7 @@ Kurulumdan önce sihirbaz paket yöneticisi durumunu denetler:
   `bash install-gui.sh --detect`.
 
 > **Arch package coexistence**: on Arch-based distros you can instead install
-> the packaged binary (`packaging/rawaccel-linux-1.2.10-1-x86_64.pkg.tar.zst`,
+> the packaged binary (`packaging/rawaccel-linux-1.2.11-1-x86_64.pkg.tar.zst`,
 > `sudo pacman -U ...`) or publish it via an AUR package. Do **not** mix
 > `setup.sh` and the pacman package: both install the systemd unit to the same
 > path (`/usr/lib/systemd/system/rawaccel.service`) and both install the
