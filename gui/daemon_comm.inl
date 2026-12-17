@@ -1,10 +1,27 @@
 // ── Daemon communication: PID lookup, status display, signal sending ──────────
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <grp.h>
+#include <unistd.h>
 #include <cerrno>
 #include <climits>
 #include <charconv>
 #include <cstring>
+
+/// True when the running process lacks the `input` group even if the account
+/// is a member in /etc/group — the state right after installation when the
+/// desktop session has not been re-logged yet.  Daemon socket and hidraw
+/// nodes are group input (0660), so IPC fails with EACCES in that state.
+static bool process_missing_input_group() {
+    struct group* g = getgrnam("input");
+    if (!g) return false;
+    if (getegid() == g->gr_gid) return false;
+    const int count = getgroups(0, nullptr);
+    if (count <= 0) return true;
+    std::vector<gid_t> groups(static_cast<size_t>(count));
+    if (getgroups(count, groups.data()) < 0) return false;
+    return std::find(groups.begin(), groups.end(), g->gr_gid) == groups.end();
+}
 
 // ── KDE / libinput acceleration detection ────────────────────────────────────
 
@@ -915,7 +932,9 @@ void update_daemon_status(AppState* S) {
     S->daemon_reachable = running && ipc_ok;
     if (unreachable) {
         gtk_label_set_markup(GTK_LABEL(S->daemon_status),
-            tr("<span foreground='#c08040'>● Daemon unreachable</span>"));
+            process_missing_input_group()
+                ? tr("<span foreground='#c08040'>● Daemon unreachable — log out and back in (input group)</span>")
+                : tr("<span foreground='#c08040'>● Daemon unreachable</span>"));
     } else if (running) {
         gtk_label_set_markup(GTK_LABEL(S->daemon_status),
             tr("<span foreground='#40c040'>● Daemon running</span>"));

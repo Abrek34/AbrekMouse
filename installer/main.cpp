@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include <grp.h>
 #include <pwd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -717,6 +718,17 @@ void on_uninstall_clicked(GtkButton*, gpointer data) {
         show_confirm(installer, Mode::Uninstall);
 }
 
+static bool current_process_has_input_group() {
+    struct group* g = getgrnam("input");
+    if (!g) return true; // system has no input group: nothing to wait for
+    if (getegid() == g->gr_gid) return true;
+    const int count = getgroups(0, nullptr);
+    if (count <= 0) return false;
+    std::vector<gid_t> groups(static_cast<size_t>(count));
+    if (getgroups(count, groups.data()) < 0) return false;
+    return std::find(groups.begin(), groups.end(), g->gr_gid) != groups.end();
+}
+
 void on_launch_clicked(GtkButton*, gpointer data) {
     auto* installer = static_cast<Installer*>(data);
     const std::string gui = find_program("rawaccel-gui");
@@ -724,6 +736,18 @@ void on_launch_clicked(GtkButton*, gpointer data) {
         show_info(installer, T("RawAccel GUI", "RawAccel GUI"),
                   T("rawaccel-gui was not found in PATH.",
                     "rawaccel-gui PATH içinde bulunamadı."));
+        return;
+    }
+    // usermod updates /etc/group immediately but the live desktop session
+    // keeps its old supplementary groups until re-login.  Launching the GUI
+    // from this stale session yields an empty device list (cannot access the
+    // daemon socket or hidraw nodes), so tell the user what to do instead.
+    if (!current_process_has_input_group()) {
+        show_info(installer, T("RawAccel GUI", "RawAccel GUI"),
+                  T("The input group was added, but this desktop session still uses the old groups.\n"
+                    "Log out and back in once, then open RawAccel GUI.",
+                    "input grubu eklendi, ancak bu masaüstü oturumu hâlâ eski gruplarla çalışıyor.\n"
+                    "Bir kez çıkış yapıp yeniden giriş yapın, ardından RawAccel GUI'yi açın."));
         return;
     }
     std::vector<char*> argv{const_cast<char*>(gui.c_str()), nullptr};

@@ -328,6 +328,8 @@ static const char* tr(const char* key) {
              "<span foreground='#40c040'>● Daemon çalışıyor</span>"},
             {"<span foreground='#c08040'>● Daemon unreachable</span>",
              "<span foreground='#c08040'>● Daemon yanıt vermiyor</span>"},
+            {"<span foreground='#c08040'>● Daemon unreachable — log out and back in (input group)</span>",
+             "<span foreground='#c08040'>● Daemon yanıt vermiyor — çıkış yapıp yeniden giriş yapın (input grubu)</span>"},
             {"<span foreground='#c04040'>● Daemon stopped</span>",
              "<span foreground='#c04040'>● Daemon durduruldu</span>"},
             {"<b><span foreground='red'>Battery: %d%% (Low!)</span></b>",

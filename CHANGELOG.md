@@ -6,6 +6,19 @@ The canonical version string lives in `include/rawaccel-base.hpp`
 (`RAWACCEL_VERSION`) and must stay in sync with `CMakeLists.txt` and
 `packaging/PKGBUILD` — bump all three together.
 
+## [1.2.12] — 2026-12-17
+
+### Fixed — kurulum sonrası `input` grubu oturumu
+
+- **Mevcut masaüstü oturumu eski gruplarla kalınca GUI cihazları göremiyordu.**
+  `usermod -aG input` hesabı hemen günceller ama açık oturum çıkış-giriş
+  yapılana kadar eski ek gruplarını korur; GUI `/run/rawaccel.sock` ve
+  `/dev/hidraw*` erişemeyince cihaz listesi boş görünüyordu. `setup.sh`
+  artık `id -nG` yerine oturum sürecinin gerçek `/proc/<pid>/status` grubunu
+  denetleyip çıkış-giriş uyarısını doğru gösteriyor; installer "RawAccel
+  GUI'yi başlat" dediğinde aynı durumu algılayıp açıklama gösteriyor; GUI
+  durum çubuğu da erişilemeyen daemon mesajına `input` grubu ipucunu ekliyor.
+
 ## [1.2.11] — 2026-12-17
 
 ### Fixed — kablosuz Logitech HID++ uyumluluğu

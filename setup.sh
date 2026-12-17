@@ -99,6 +99,34 @@ run_as_real_user() {
     fi
 }
 
+# Returns 0 when the desktop user's live session process exists and does NOT
+# yet carry the `input` group.  `usermod -aG input` updates /etc/group
+# immediately, so `id -nG "$REAL_USER"` becomes true right away even though
+# the already-running desktop session keeps its old supplementary groups;
+# that session cannot open /run/rawaccel.sock or /dev/hidraw* and the GUI
+# shows an empty device list until the user logs out and back in.  Inspect
+# the real Groups: list of the user's session manager (or oldest process)
+# instead of the NSS account lookup.
+session_input_group_stale() {
+    [[ -n "$REAL_USER" ]] || return 1
+    local uid gid pid groups
+    uid=$(id -u "$REAL_USER" 2>/dev/null) || return 1
+    gid=$(getent group input 2>/dev/null | cut -d: -f3)
+    [[ -n "$gid" ]] || return 1
+    # Prefer the systemd user manager; fall back to a desktop shell or the
+    # oldest process owned by the user on non-systemd sessions.
+    pid=$(pgrep -u "$uid" -f 'systemd --user' 2>/dev/null | head -n1 || true)
+    if [[ -z "$pid" ]]; then
+        pid=$(pgrep -u "$uid" -f 'plasmashell|gnome-shell|sway|Hyprland|xfce4-session|mate-session|lxsession' 2>/dev/null | head -n1 || true)
+    fi
+    if [[ -z "$pid" ]]; then
+        pid=$(pgrep -u "$uid" -o 2>/dev/null | head -n1 || true)
+    fi
+    [[ -n "$pid" ]] || return 1
+    groups=$(awk '/^Groups:/{ $1=""; print; exit }' "/proc/$pid/status" 2>/dev/null) || return 1
+    [[ " $groups " != *" $gid "* ]]
+}
+
 # ── Distro tespiti ────────────────────────────────────────────────────────────
 DISTRO_ID=""
 if [[ -f /etc/os-release ]]; then
@@ -573,7 +601,11 @@ verify_install() {
     if systemctl is-active --quiet rawaccel.service; then ok "Servis ÇALIŞIYOR"
     else err "Servis ÇALIŞMIYOR — journalctl -u rawaccel -n 50"; missing=1; fi
     if [[ -n "$REAL_USER" ]] && id -nG "$REAL_USER" | grep -qw input; then
-        ok "$REAL_USER 'input' grubunda"
+        if session_input_group_stale; then
+            warn "$REAL_USER hesabı 'input' grubunda ama açık oturum eski gruplarla çalışıyor (çıkış-giriş gerekir)"
+        else
+            ok "$REAL_USER 'input' grubunda"
+        fi
     elif [[ -n "$REAL_USER" ]]; then
         warn "$REAL_USER henüz 'input' grubunda değil (çıkış-giriş gerekir)"
     fi
@@ -624,10 +656,16 @@ print_summary() {
     echo "  /etc/rawaccel/settings.json       (servis kullanıyor)"
     echo "  ~/.config/rawaccel/settings.json  (GUI kullanıyor)"
     echo ""
-    if [[ -n "$REAL_USER" && "$REAL_USER" != "root" ]] && ! id -nG "$REAL_USER" | grep -qw input; then
-        warn "$REAL_USER 'input' grubuna eklendi ama mevcut oturumda etkin değil."
-        warn "Bir kez ${C_BOLD}çıkış-giriş${C_RESET} yapın (veya yeniden başlatın)."
-        echo ""
+    if [[ -n "$REAL_USER" && "$REAL_USER" != "root" ]]; then
+        if ! id -nG "$REAL_USER" | grep -qw input; then
+            warn "$REAL_USER 'input' grubuna eklenemedi."
+            warn "Bir kez ${C_BOLD}çıkış-giriş${C_RESET} yapın (veya yeniden başlatın)."
+            echo ""
+        elif session_input_group_stale; then
+            warn "$REAL_USER hesabı 'input' grubuna eklendi ama mevcut oturumda etkin değil."
+            warn "Bir kez ${C_BOLD}çıkış-giriş${C_RESET} yapın (veya yeniden başlatın)."
+            echo ""
+        fi
     fi
     echo "${C_BOLD}Servis durumu:${C_RESET}"
     systemctl status rawaccel --no-pager 2>&1 | head -8 || true
