@@ -1,0 +1,30 @@
+{
+  "profiles": [
+    {
+      "device_id": "",
+      "name": "default",
+      "dev_cfg": { "disable": false, "dpi": 800, "polling_rate": 1000 },
+      "prof": {
+        "name": "default",
+        "raw_passthrough": false,
+        "domain_weights": { "x": 1.0, "y": 1.0 },
+        "range_weights": { "x": 1.0, "y": 1.0 },
+        "accel_x": { "mode": "noaccel", "gain": true },
+        "accel_y": { "mode": "noaccel", "gain": true },
+        "speed_processor_args": { "whole": true, "lp_norm": 2.0, "input_speed_smooth_halflife": 0.0, "scale_smooth_halflife": 0.0, "output_speed_smooth_halflife": 0.0 },
+        "output_dpi": 1000.0,
+        "yx_output_dpi_ratio": 1.0,
+        "lr_output_dpi_ratio": 1.0,
+        "ud_output_dpi_ratio": 1.0,
+        "degrees_rotation": 0.0,
+        "degrees_snap": 0.0,
+        "speed_min": 0.0,
+        "speed_max": 0.0
+      },
+      "match_app": ""
+    }
+  ],
+  "active_profile": "default",
+  "use_raw_input": true,
+  "version": "1.0.0"
+}

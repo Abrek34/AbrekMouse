@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RawAccel Rust
+Comment=RawAccel mouse acceleration (Rust port)
+Exec=rawaccel-gui
+Terminal=false
+Categories=Settings;Utility;
