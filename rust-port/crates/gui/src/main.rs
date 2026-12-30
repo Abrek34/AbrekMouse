@@ -253,6 +253,13 @@ fn build_ui(app: &Application) {
         "Synchronous modunda hedef hız.\nÇocuk anlatımı: Senkron modun hız ayarı.", &window);
     adv_box.append(&Label::new(Some("Gelişmiş mod ayarları (natural/jump/synchronous)")));
     adv_box.append(&adv_grid);
+    let lut_row = GtkBox::new(Orientation::Horizontal, 8);
+    lut_row.append(&Label::new(Some("LUT JSON dosyası:")));
+    let lut_path = gtk4::Entry::builder().placeholder_text("/path/to/lookup.json").hexpand(true).build();
+    lut_row.append(&lut_path);
+    let btn_lut_load = Button::with_label("LUT Yükle");
+    lut_row.append(&btn_lut_load);
+    adv_box.append(&lut_row);
     root.append(&adv_box);
 
     let y_box = GtkBox::new(Orientation::Vertical, 6);
@@ -740,6 +747,52 @@ fn build_ui(app: &Application) {
         let status_c = status.clone();
         btn_daemon_ping.connect_clicked(move |_| {
             match daemon_cmd("ping") { Ok(r) => status_c.set_text(&format!("Daemon: {r}")), Err(e) => status_c.set_text(&format!("Daemon hata: {e}")) }
+        });
+    }
+    {
+        let cfg_c = cfg.clone();
+        let combo = profile_combo.clone();
+        let status_c = status.clone();
+        let lut_path_c = lut_path.clone();
+        btn_lut_load.connect_clicked(move |_| {
+            let path = lut_path_c.text().to_string();
+            if path.trim().is_empty() { status_c.set_text("❌ LUT dosya yolu boş."); return; }
+            match std::fs::read_to_string(path.trim()) {
+                Ok(txt) => {
+                    // Accept either {"data":[...], "length":N} or raw array [x1,y1,...]
+                    let parsed: Result<serde_json::Value, _> = serde_json::from_str(&txt);
+                    match parsed {
+                        Ok(v) => {
+                            let (data, len) = if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                                let data: Vec<f32> = arr.iter().filter_map(|n| n.as_f64().map(|x| x as f32)).collect();
+                                let len = v.get("length").and_then(|n| n.as_i64()).unwrap_or(data.len() as i64) as i32;
+                                (data, len)
+                            } else if let Some(arr) = v.as_array() {
+                                let data: Vec<f32> = arr.iter().filter_map(|n| n.as_f64().map(|x| x as f32)).collect();
+                                let len = data.len() as i32;
+                                (data, len)
+                            } else { (Vec::<f32>::new(), 0) };
+                            if data.len() < 4 || len < 4 {
+                                status_c.set_text("❌ LUT verisi geçersiz (en az 2 nokta gerekir).");
+                                return;
+                            }
+                            let mut c = cfg_c.borrow_mut();
+                            let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
+                            if let Some(p) = c.profiles.iter_mut().find(|p| p.name == name) {
+                                p.prof.accel_x.data = data.clone();
+                                p.prof.accel_x.length = len;
+                                p.prof.accel_y.data = data;
+                                p.prof.accel_y.length = len;
+                                status_c.set_text("✅ LUT yüklendi (profile kaydetmeyi unutma).");
+                            } else {
+                                status_c.set_text("❌ Profil bulunamadı.");
+                            }
+                        }
+                        Err(e) => status_c.set_text(&format!("❌ LUT JSON parse hatası: {e}")),
+                    }
+                }
+                Err(e) => status_c.set_text(&format!("❌ LUT dosyası okunamadı: {e}")),
+            }
         });
     }
     {
