@@ -155,7 +155,9 @@ fn build_ui(app: &Application) {
     btn_apply.add_css_class("suggested-action");
     let btn_start_daemon = Button::with_label("Daemon Başlat (pkexec)");
     let btn_new_preset = Button::with_label("Preset Ekle (natural)");
-    profile_row.append(&btn_apply); profile_row.append(&btn_save); profile_row.append(&btn_reload); profile_row.append(&btn_new_preset); profile_row.append(&btn_start_daemon);
+    let btn_copy_profile = Button::with_label("Kopyala");
+    let btn_delete_profile = Button::with_label("Sil");
+    profile_row.append(&btn_apply); profile_row.append(&btn_save); profile_row.append(&btn_reload); profile_row.append(&btn_new_preset); profile_row.append(&btn_copy_profile); profile_row.append(&btn_delete_profile); profile_row.append(&btn_start_daemon);
     root.append(&profile_row);
 
     let status = Label::new(Some("Hazır"));
@@ -752,6 +754,39 @@ fn build_ui(app: &Application) {
             }
             let c = cfg_c.borrow(); refresh_combo(&combo, &c); drop(c);
             status_c.set_text("Preset eklendi.");
+        });
+    }
+    {
+        let cfg_c = cfg.clone(); let combo = profile_combo.clone(); let status_c = status.clone();
+        btn_copy_profile.connect_clicked(move |_| {
+            let mut c = cfg_c.borrow_mut();
+            let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
+            if let Some(p) = c.profiles.iter().find(|p| p.name == name).cloned() {
+                let mut n = format!("{}-copy", p.name);
+                let mut i = 1;
+                while c.profiles.iter().any(|x| x.name == n) { i += 1; n = format!("{}-copy{}", p.name, i); }
+                let mut np = p;
+                np.name = n.clone();
+                np.prof.name = n.clone();
+                c.profiles.push(np);
+                c.active_profile = n;
+                refresh_combo(&combo, &c);
+                status_c.set_text("Profil kopyalandı.");
+            }
+        });
+    }
+    {
+        let cfg_c = cfg.clone(); let combo = profile_combo.clone(); let status_c = status.clone();
+        btn_delete_profile.connect_clicked(move |_| {
+            let mut c = cfg_c.borrow_mut();
+            if c.profiles.len() <= 1 { status_c.set_text("❌ Son profil silinemez."); return; }
+            let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
+            if let Some(pos) = c.profiles.iter().position(|p| p.name == name) {
+                c.profiles.remove(pos);
+                c.active_profile = c.profiles.first().map(|p| p.name.clone()).unwrap_or_else(|| "default".into());
+                refresh_combo(&combo, &c);
+                status_c.set_text("Profil silindi.");
+            }
         });
     }
 
