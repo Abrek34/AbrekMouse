@@ -261,7 +261,9 @@ fn build_ui(app: &Application) {
     let lut_path = gtk4::Entry::builder().placeholder_text("/path/to/lookup.json").hexpand(true).build();
     lut_row.append(&lut_path);
     let btn_lut_load = Button::with_label("LUT Yükle");
+    let btn_lut_export = Button::with_label("LUT Dışa Aktar");
     lut_row.append(&btn_lut_load);
+    lut_row.append(&btn_lut_export);
     adv_box.append(&lut_row);
     root.append(&adv_box);
 
@@ -757,6 +759,30 @@ fn build_ui(app: &Application) {
         let status_c = status.clone();
         btn_daemon_ping.connect_clicked(move |_| {
             match daemon_cmd("ping") { Ok(r) => status_c.set_text(&format!("Daemon: {r}")), Err(e) => status_c.set_text(&format!("Daemon hata: {e}")) }
+        });
+    }
+    {
+        let cfg_c = cfg.clone();
+        let combo = profile_combo.clone();
+        let status_c = status.clone();
+        let lut_path_c = lut_path.clone();
+        btn_lut_export.connect_clicked(move |_| {
+            let path = lut_path_c.text().to_string();
+            if path.trim().is_empty() { status_c.set_text("❌ LUT dosya yolu boş."); return; }
+            let c = cfg_c.borrow();
+            let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
+            if let Some(p) = c.profiles.iter().find(|p| p.name == name) {
+                let obj = serde_json::json!({"length": p.prof.accel_x.length, "data": p.prof.accel_x.data});
+                match serde_json::to_string_pretty(&obj) {
+                    Ok(txt) => match std::fs::write(path.trim(), txt) {
+                        Ok(_) => status_c.set_text("✅ LUT dışa aktarıldı."),
+                        Err(e) => status_c.set_text(&format!("❌ LUT yazma hatası: {e}")),
+                    },
+                    Err(e) => status_c.set_text(&format!("❌ LUT JSON hatası: {e}")),
+                }
+            } else {
+                status_c.set_text("❌ Profil bulunamadı.");
+            }
         });
     }
     {
