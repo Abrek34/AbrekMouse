@@ -110,6 +110,7 @@ pub struct SpeedProcessor {
     pub scale_smoother: SimpleEmaSmoother,
     pub scale_smoother_y: SimpleEmaSmoother,
     pub output_smoother: LinearEmaSmoother,
+    pub output_smoother_y: LinearEmaSmoother,
 }
 impl Default for SpeedProcessor {
     fn default() -> Self {
@@ -124,6 +125,7 @@ impl Default for SpeedProcessor {
             scale_smoother: SimpleEmaSmoother::default(),
             scale_smoother_y: SimpleEmaSmoother::default(),
             output_smoother: LinearEmaSmoother::default(),
+            output_smoother_y: LinearEmaSmoother::default(),
         };
         sp.init(&SpeedArgs::default());
         sp
@@ -134,6 +136,10 @@ impl SpeedProcessor {
     pub const OUTPUT_TREND_HALFLIFE: f64 = 0.70;
     pub const IPS_FACTOR_MAX: f64 = 1e6;
 
+    /// Recompute the distance mode, smoothing flags and EMA coefficients from
+    /// `args`. Unlike [`init`](Self::init), this intentionally does **not**
+    /// reset smoother accumulators; use [`reconfigure`](Self::reconfigure) to
+    /// preserve running state across a live profile reload.
     pub fn init_coeff(&mut self, args: &SpeedArgs) {
         self.args = args.clone();
         if !args.whole {
@@ -156,23 +162,79 @@ impl SpeedProcessor {
             self.scale_smoother.init_coeff(args.scale_smooth_halflife);
             self.scale_smoother_y.init_coeff(args.scale_smooth_halflife);
         }
-        if self.should_smooth_output { self.output_smoother.init_coeff(args.output_speed_smooth_halflife, Self::OUTPUT_TREND_HALFLIFE); }
+        if self.should_smooth_output {
+            self.output_smoother.init_coeff(args.output_speed_smooth_halflife, Self::OUTPUT_TREND_HALFLIFE);
+            self.output_smoother_y.init_coeff(args.output_speed_smooth_halflife, Self::OUTPUT_TREND_HALFLIFE);
+        }
     }
+
     pub fn reset_smoothers(&mut self) {
-        self.input_smoother.reset(); self.input_smoother_y.reset();
-        self.scale_smoother.reset(); self.scale_smoother_y.reset();
+        self.input_smoother.reset();
+        self.input_smoother_y.reset();
+        self.scale_smoother.reset();
+        self.scale_smoother_y.reset();
         self.output_smoother.reset();
+        self.output_smoother_y.reset();
     }
-    pub fn init(&mut self, args: &SpeedArgs) { self.init_coeff(args); self.reset_smoothers(); }
-    pub fn calc_speed_whole(&mut self, input: Vec2d, time: f64) -> f64 {
-        let mut speed = match self.dist_mode {
-            DistanceMode::Max => maxsd(input.x.abs(), input.y.abs()),
-            DistanceMode::Lp => lp_distance(input, self.args.lp_norm),
-            _ => magnitude(input),
+
+    pub fn init(&mut self, args: &SpeedArgs) {
+        self.init_coeff(args);
+        self.reset_smoothers();
+    }
+
+    /// Live-reload counterpart of [`init`](Self::init), mirroring original
+    /// RawAccel: keep EMA state for smoothers that were already active, reset a
+    /// smoother only when it is switched on (or when whole/separate flips and
+    /// would leave stale per-axis state).
+    pub fn reconfigure(&mut self, args: &SpeedArgs) {
+        let prev_input = self.should_smooth_input;
+        let prev_scale = self.should_smooth_scale;
+        let prev_output = self.should_smooth_output;
+        let prev_whole = self.dist_mode != DistanceMode::Separate;
+        self.init_coeff(args);
+        let now_whole = self.dist_mode != DistanceMode::Separate;
+        if prev_whole != now_whole {
+            self.reset_smoothers();
+        }
+        if self.should_smooth_input && !prev_input {
+            self.input_smoother.reset();
+            self.input_smoother_y.reset();
+        }
+        if self.should_smooth_scale && !prev_scale {
+            self.scale_smoother.reset();
+            self.scale_smoother_y.reset();
+        }
+        if self.should_smooth_output && !prev_output {
+            self.output_smoother.reset();
+            self.output_smoother_y.reset();
+        }
+    }
+
+    /// Whole-axis speed: distance over the already domain-weighted velocity
+    /// vector (inches/sec), then optional input-speed smoothing. Time division
+    /// happened before this call when `ips_factor` was applied.
+    pub fn calc_speed_whole(&mut self, abs_weighted_vel: Vec2d, time: f64) -> f64 {
+        let speed = match self.dist_mode {
+            DistanceMode::Max => maxsd(abs_weighted_vel.x.abs(), abs_weighted_vel.y.abs()),
+            DistanceMode::Lp => lp_distance(abs_weighted_vel, self.args.lp_norm),
+            _ => magnitude(abs_weighted_vel),
         };
-        if time > 0.0 { speed /= time; }
-        if self.should_smooth_input { speed = self.input_smoother.smooth(speed, time); }
-        speed
+        if self.should_smooth_input {
+            self.input_smoother.smooth(speed, time)
+        } else {
+            speed
+        }
+    }
+
+    /// Separate-axis speed: smooth each absolute domain-weighted velocity
+    /// component independently and return the two smoothed speeds.
+    pub fn calc_speed_separate(&mut self, abs_weighted_vel: Vec2d, time: f64) -> Vec2d {
+        let mut v = Vec2d::new(abs_weighted_vel.x.abs(), abs_weighted_vel.y.abs());
+        if self.should_smooth_input {
+            v.x = self.input_smoother.smooth(v.x, time);
+            v.y = self.input_smoother_y.smooth(v.y, time);
+        }
+        v
     }
 }
 
@@ -706,115 +768,272 @@ impl Lookup {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModifierFlags {
+    pub apply_rotate: bool,
+    pub compute_ref_angle: bool,
+    pub apply_snap: bool,
+    pub clamp_speed: bool,
+    pub apply_directional_weight: bool,
+    pub apply_dir_mul_x: bool,
+    pub apply_dir_mul_y: bool,
+}
+
+impl ModifierFlags {
+    pub fn from_profile(profile: &crate::config::Profile) -> Self {
+        let apply_rotate = profile.degrees_rotation.abs() > 1e-9;
+        let apply_snap = profile.degrees_snap.abs() > 1e-9;
+        let apply_directional_weight = profile.speed_processor_args.whole
+            && (profile.range_weights.x - profile.range_weights.y).abs() > 1e-9;
+        Self {
+            apply_rotate,
+            compute_ref_angle: apply_snap || apply_directional_weight,
+            apply_snap,
+            clamp_speed: profile.speed_max > 0.0 && profile.speed_min <= profile.speed_max,
+            apply_directional_weight,
+            apply_dir_mul_x: (profile.lr_output_dpi_ratio - 1.0).abs() > 1e-9,
+            apply_dir_mul_y: (profile.ud_output_dpi_ratio - 1.0).abs() > 1e-9,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Modifier {
     pub speed_processor: SpeedProcessor,
     pub accel_x: AccelImpl,
     pub accel_y: AccelImpl,
     pub args: crate::config::Profile,
-    pub snap_dir: Vec2d,
-    pub degrees_snap: f64,
     pub rot_dir: Vec2d,
+    pub degrees_snap: f64,
+    flags: ModifierFlags,
+    output_dpi_adjustment_factor: f64,
+    dpi_factor: f64,
 }
 
 impl Modifier {
+    /// Build a modifier using normalized 1000-DPI input (no device DPI
+    /// normalization). Use [`new_with_dpi`](Self::new_with_dpi) in the daemon
+    /// so counts are converted through the device's real DPI.
     pub fn new(profile: &crate::config::Profile) -> Self {
+        Self::new_with_dpi(profile, 1.0)
+    }
+
+    /// `dpi_factor` is `NORMALIZED_DPI / device_dpi`, matching original
+    /// RawAccel's `input_dpi_normalization_factor`.
+    pub fn new_with_dpi(profile: &crate::config::Profile, dpi_factor: f64) -> Self {
         let mut speed_processor = SpeedProcessor::default();
         speed_processor.init(&profile.speed_processor_args);
+        let dpi_factor = sanitize_dpi_factor(dpi_factor);
         Self {
             accel_x: AccelImpl::from_args(&profile.accel_x),
             accel_y: AccelImpl::from_args(&profile.accel_y),
             speed_processor,
-            snap_dir: crate::math::direction(profile.degrees_snap),
-            degrees_snap: profile.degrees_snap,
             rot_dir: crate::math::direction(profile.degrees_rotation),
+            degrees_snap: profile.degrees_snap,
+            flags: ModifierFlags::from_profile(profile),
+            output_dpi_adjustment_factor: profile.output_dpi / crate::config::NORMALIZED_DPI,
+            dpi_factor,
             args: profile.clone(),
         }
     }
 
+    pub fn dpi_factor(&self) -> f64 {
+        self.dpi_factor
+    }
+
+    pub fn set_dpi_factor(&mut self, dpi_factor: f64) {
+        self.dpi_factor = sanitize_dpi_factor(dpi_factor);
+    }
+
+    pub fn output_dpi_adjustment_factor(&self) -> f64 {
+        self.output_dpi_adjustment_factor
+    }
+
+    pub fn flags(&self) -> ModifierFlags {
+        self.flags
+    }
+
+    /// Apply a new profile while preserving EMA state where original RawAccel
+    /// does (the speed processor's `reconfigure` semantics).
+    pub fn reconfigure(&mut self, profile: &crate::config::Profile) {
+        self.accel_x = AccelImpl::from_args(&profile.accel_x);
+        self.accel_y = AccelImpl::from_args(&profile.accel_y);
+        self.speed_processor.reconfigure(&profile.speed_processor_args);
+        self.rot_dir = crate::math::direction(profile.degrees_rotation);
+        self.degrees_snap = profile.degrees_snap;
+        self.flags = ModifierFlags::from_profile(profile);
+        self.output_dpi_adjustment_factor = profile.output_dpi / crate::config::NORMALIZED_DPI;
+        self.args = profile.clone();
+    }
+
+    /// Rotation, angle snap and input-speed clamp. Mirrors original
+    /// `modifier::modify`'s pre-speed transforms and returns the reference
+    /// angle used by whole-mode directional range weighting.
+    fn pre_speed_transforms(&self, in_vec: &mut Vec2d, ips_factor: f64) -> f64 {
+        let flags = self.flags;
+        let mut reference_angle = 0.0;
+
+        if flags.apply_rotate {
+            *in_vec = crate::math::rotate(*in_vec, self.rot_dir);
+        }
+
+        if flags.compute_ref_angle
+            && (in_vec.x.abs() >= 1e-9 || in_vec.y.abs() >= 1e-9)
+        {
+            if in_vec.x.abs() < 1e-9 {
+                reference_angle = std::f64::consts::FRAC_PI_2;
+            } else if in_vec.y.abs() < 1e-9 {
+                reference_angle = 0.0;
+            } else {
+                reference_angle = (in_vec.y / in_vec.x).abs().atan();
+            }
+
+            if flags.apply_snap {
+                let snap = self.degrees_snap.to_radians();
+                if reference_angle > std::f64::consts::FRAC_PI_2 - snap {
+                    reference_angle = std::f64::consts::FRAC_PI_2;
+                    *in_vec = Vec2d::new(
+                        0.0,
+                        magnitude(*in_vec).copysign(in_vec.y),
+                    );
+                } else if reference_angle < snap {
+                    reference_angle = 0.0;
+                    *in_vec = Vec2d::new(
+                        magnitude(*in_vec).copysign(in_vec.x),
+                        0.0,
+                    );
+                }
+            }
+        }
+
+        if flags.clamp_speed {
+            let speed = magnitude(*in_vec) * ips_factor;
+            if speed > 0.0 && speed.is_finite() {
+                let ratio = crate::math::clampsd(speed, self.args.speed_min, self.args.speed_max) / speed;
+                if ratio.is_finite() {
+                    in_vec.x *= ratio;
+                    in_vec.y *= ratio;
+                }
+            }
+        }
+
+        reference_angle
+    }
+
+    /// Apply the modifier using the modifier's configured device DPI factor.
     pub fn modify(&mut self, input: Vec2d, time_ms: f64) -> Vec2d {
+        self.modify_with_dpi(input, time_ms, self.dpi_factor)
+    }
+
+    /// Apply the modifier with an explicit `dpi_factor` (`NORMALIZED_DPI /
+    /// device_dpi`). Non-finite or non-positive time intervals return zero and
+    /// do not mutate smoother state.
+    pub fn modify_with_dpi(&mut self, input: Vec2d, time_ms: f64, dpi_factor: f64) -> Vec2d {
         if !time_ms.is_finite() || time_ms <= 0.0 {
             return Vec2d::default();
         }
-        let time = time_ms; // milliseconds
+        if !input.x.is_finite() || !input.y.is_finite() {
+            return Vec2d::default();
+        }
+
+        let time = time_ms;
+        let dpi_factor = sanitize_dpi_factor(dpi_factor);
+        let mut ips_factor = dpi_factor / time;
+        if !ips_factor.is_finite() || ips_factor > SpeedProcessor::IPS_FACTOR_MAX {
+            ips_factor = SpeedProcessor::IPS_FACTOR_MAX;
+        }
+
         let mut in_vec = input;
-        // apply domain weights
-        in_vec.x *= self.args.domain_weights.x;
-        in_vec.y *= self.args.domain_weights.y;
 
-        let whole = self.args.speed_processor_args.whole && self.speed_processor.dist_mode != DistanceMode::Separate;
-        let (mut out_x, mut out_y);
+        // 1-3. Rotation, angle snap, input speed clamp (before acceleration).
+        let reference_angle = self.pre_speed_transforms(&mut in_vec, ips_factor);
 
-        if whole {
-            let speed = self.speed_processor.calc_speed_whole(in_vec, time);
-            let mut scale_x = self.accel_x.apply(speed, &self.args.accel_x);
-            let mut scale_y = self.accel_y.apply(speed, &self.args.accel_y);
+        // 4. Domain weights affect only the speed domain, never the output
+        // vector itself.
+        let abs_weighted_vel = Vec2d::new(
+            (in_vec.x * ips_factor * self.args.domain_weights.x).abs(),
+            (in_vec.y * ips_factor * self.args.domain_weights.y).abs(),
+        );
+
+        let separate = self.speed_processor.dist_mode == DistanceMode::Separate;
+        if separate {
+            let abs_vel = self.speed_processor.calc_speed_separate(abs_weighted_vel, time);
+
+            let mut scale_x = 1.0
+                + (self.accel_x.apply(abs_vel.x, &self.args.accel_x) - 1.0)
+                    * self.args.range_weights.x;
+            let mut scale_y = 1.0
+                + (self.accel_y.apply(abs_vel.y, &self.args.accel_y) - 1.0)
+                    * self.args.range_weights.y;
+
             if self.speed_processor.should_smooth_scale {
-                // simple: smooth scale using same smoother (approx)
                 scale_x = self.speed_processor.scale_smoother.smooth(scale_x, time);
-                scale_y = scale_x; // simplified for whole mode
+                scale_y = self.speed_processor.scale_smoother_y.smooth(scale_y, time);
             }
-            out_x = in_vec.x * scale_x;
-            out_y = in_vec.y * scale_y;
+
+            in_vec.x *= scale_x;
+            in_vec.y *= scale_y;
+
+            if self.speed_processor.should_smooth_output {
+                let sx = in_vec.x.abs();
+                let sy = in_vec.y.abs();
+                in_vec.x = self.speed_processor.output_smoother.smooth(sx, time).copysign(in_vec.x);
+                in_vec.y = self.speed_processor.output_smoother_y.smooth(sy, time).copysign(in_vec.y);
+            }
         } else {
-            // per-axis
-            let mut sx = in_vec.x.abs();
-            let mut sy = in_vec.y.abs();
-            if time > 0.0 { sx /= time; sy /= time; }
-            if self.speed_processor.should_smooth_input {
-                sx = self.speed_processor.input_smoother.smooth(sx, time);
-                sy = self.speed_processor.input_smoother_y.smooth(sy, time);
+            let speed = self.speed_processor.calc_speed_whole(abs_weighted_vel, time);
+
+            let mut range_weight = self.args.range_weights.x;
+            if self.flags.apply_directional_weight {
+                let diff = self.args.range_weights.y - self.args.range_weights.x;
+                range_weight += 2.0 / std::f64::consts::PI * reference_angle * diff;
             }
-            let mut gx = self.accel_x.apply(sx, &self.args.accel_x);
-            let mut gy = self.accel_y.apply(sy, &self.args.accel_y);
+
+            let mut scale = 1.0
+                + (self.accel_x.apply(speed, &self.args.accel_x) - 1.0) * range_weight;
+
             if self.speed_processor.should_smooth_scale {
-                gx = self.speed_processor.scale_smoother.smooth(gx, time);
-                gy = self.speed_processor.scale_smoother_y.smooth(gy, time);
+                scale = self.speed_processor.scale_smoother.smooth(scale, time);
             }
-            out_x = in_vec.x * gx;
-            out_y = in_vec.y * gy;
-        }
 
-        // range weights
-        out_x *= self.args.range_weights.x;
-        out_y *= self.args.range_weights.y;
+            in_vec.x *= scale;
+            in_vec.y *= scale;
 
-        // rotation
-        if self.args.degrees_rotation != 0.0 {
-            let v = crate::math::rotate(Vec2d::new(out_x, out_y), self.rot_dir);
-            out_x = v.x; out_y = v.y;
-        }
-
-        // snap
-        if self.args.degrees_snap > 0.0 {
-            let mag = magnitude(Vec2d::new(out_x, out_y));
-            if mag > 0.0 {
-                let dir = crate::math::direction(self.args.degrees_snap);
-                // snap to nearest axis-aligned direction in snap cone (simplified)
-                let angle = out_y.atan2(out_x).abs();
-                let snap = self.args.degrees_snap * std::f64::consts::PI / 180.0;
-                if angle < snap { out_y = 0.0; out_x = mag * out_x.signum(); }
-                else if (std::f64::consts::FRAC_PI_2 - angle).abs() < snap { out_x = 0.0; out_y = mag * out_y.signum(); }
-                let _ = dir;
+            if self.speed_processor.should_smooth_output {
+                let mag = magnitude(in_vec);
+                if mag > 0.0 {
+                    let smoothed_mag = self.speed_processor.output_smoother.smooth(mag, time);
+                    let ratio = smoothed_mag / mag;
+                    in_vec.x *= ratio;
+                    in_vec.y *= ratio;
+                }
             }
         }
 
-        // speed clamp
-        let speed_out = magnitude(Vec2d::new(out_x, out_y));
-        if self.args.speed_max > 0.0 && speed_out > self.args.speed_max {
-            let k = self.args.speed_max / speed_out;
-            out_x *= k; out_y *= k;
+        // 5. Output DPI normalization and directional (negative-only) ratios.
+        // dpi_adjustment = (output_dpi / NORMALIZED_DPI) * (NORMALIZED_DPI / device_dpi)
+        let dpi_adjustment = self.output_dpi_adjustment_factor * dpi_factor;
+        in_vec.x *= dpi_adjustment;
+        in_vec.y *= dpi_adjustment * self.args.yx_output_dpi_ratio;
+
+        if self.flags.apply_dir_mul_x && in_vec.x < 0.0 {
+            in_vec.x *= self.args.lr_output_dpi_ratio;
         }
-        if self.args.speed_min > 0.0 && speed_out > 0.0 && speed_out < self.args.speed_min {
-            let k = self.args.speed_min / speed_out;
-            out_x *= k; out_y *= k;
+        if self.flags.apply_dir_mul_y && in_vec.y < 0.0 {
+            in_vec.y *= self.args.ud_output_dpi_ratio;
         }
 
-        // output dpi ratio
-        out_x *= self.args.lr_output_dpi_ratio;
-        out_y *= self.args.ud_output_dpi_ratio * self.args.yx_output_dpi_ratio;
+        if !in_vec.x.is_finite() || !in_vec.y.is_finite() {
+            return Vec2d::default();
+        }
+        in_vec
+    }
+}
 
-        if !out_x.is_finite() || !out_y.is_finite() { return Vec2d::default(); }
-        Vec2d::new(out_x, out_y)
+fn sanitize_dpi_factor(dpi_factor: f64) -> f64 {
+    if dpi_factor.is_finite() && dpi_factor > 0.0 {
+        dpi_factor
+    } else {
+        1.0
     }
 }

@@ -96,7 +96,12 @@ fn start_ipc_server(shared: Arc<Mutex<Shared>>) -> Result<()> {
                     let mut s = shared2.lock().unwrap();
                     let p = s.config_path.clone();
                     match load_shared(p) {
-                        Ok(mut ns) => { ns.dirty = true; *s = ns; "ok\n".to_string() }
+                        Ok(mut ns) => {
+                            ns.grabbed_devices = s.grabbed_devices.clone();
+                            ns.dirty = true;
+                            *s = ns;
+                            "ok\n".to_string()
+                        }
                         Err(e) => format!("error: {e}\n"),
                     }
                 }
@@ -122,7 +127,13 @@ fn start_ipc_server(shared: Arc<Mutex<Shared>>) -> Result<()> {
                     else {
                         let mut out = String::new();
                         for (p, info) in devs {
-                            out.push_str(&format!("{} vendor={:04x} product={:04x}\n", p, info.vendor as u16, info.product as u16));
+                            out.push_str(&format!(
+                                "{} vendor={:04x} product={:04x} name={}\n",
+                                p,
+                                info.vendor as u16,
+                                info.product as u16,
+                                crate::hidpp_transport::hidraw_name(&p)
+                            ));
                         }
                         out
                     }
@@ -135,7 +146,17 @@ fn start_ipc_server(shared: Arc<Mutex<Shared>>) -> Result<()> {
                         for (p, _) in devs {
                             match crate::hidpp_transport::query_basic_status(&p) {
                                 Ok(st) => {
-                                    out.push_str(&format!("path={} dev_index={} dpi={:?} rate_ms={:?} dpi_list={:?}\n", st.path, st.device_index, st.dpi, st.report_rate_ms, st.dpi_list));
+                                    out.push_str(&format!(
+                                        "path={} name={} dev_index={} dpi={:?} rate_ms={:?} rate_hz={:?} rate_supported_hz={:?} dpi_list={:?}\n",
+                                        st.path,
+                                        crate::hidpp_transport::hidraw_name(&st.path),
+                                        st.device_index,
+                                        st.dpi,
+                                        st.report_rate_ms,
+                                        st.report_rate_hz,
+                                        st.report_rate_supported_hz,
+                                        st.dpi_list
+                                    ));
                                 }
                                 Err(e) => { out.push_str(&format!("path={} error={}\n", p, e)); }
                             }
@@ -147,21 +168,28 @@ fn start_ipc_server(shared: Arc<Mutex<Shared>>) -> Result<()> {
                     let parts: Vec<&str> = c.split_whitespace().collect();
                     if parts.len() != 3 { "error: usage set-dpi <hidraw_path> <dpi>\n".to_string() }
                     else if let Ok(dpi) = parts[2].parse::<u16>() {
-                        match crate::hidpp_transport::set_dpi(parts[1], dpi) { Ok(true)=>"ok\n".to_string(), Ok(false)=>"error: not supported\n".to_string(), Err(e)=>format!("error: {e}\n") }
+                        match crate::hidpp_transport::set_dpi_any(parts[1], dpi) { Ok(true)=>"ok\n".to_string(), Ok(false)=>"error: not supported\n".to_string(), Err(e)=>format!("error: {e}\n") }
                     } else { "error: invalid dpi\n".to_string() }
+                }
+                c if c.starts_with("set-rate-hz ") => {
+                    let parts: Vec<&str> = c.split_whitespace().collect();
+                    if parts.len() != 3 { "error: usage set-rate-hz <hidraw_path> <hz>\n".to_string() }
+                    else if let Ok(hz) = parts[2].parse::<u32>() {
+                        match crate::hidpp_transport::set_report_rate_hz_any(parts[1], hz) { Ok(true)=>"ok\n".to_string(), Ok(false)=>"error: not supported\n".to_string(), Err(e)=>format!("error: {e}\n") }
+                    } else { "error: invalid hz\n".to_string() }
                 }
                 c if c.starts_with("set-rate ") => {
                     let parts: Vec<&str> = c.split_whitespace().collect();
                     if parts.len() != 3 { "error: usage set-rate <hidraw_path> <ms>\n".to_string() }
                     else if let Ok(ms) = parts[2].parse::<u8>() {
-                        match crate::hidpp_transport::set_report_rate_ms(parts[1], ms) { Ok(true)=>"ok\n".to_string(), Ok(false)=>"error: not supported\n".to_string(), Err(e)=>format!("error: {e}\n") }
+                        match crate::hidpp_transport::set_report_rate_ms_any(parts[1], ms) { Ok(true)=>"ok\n".to_string(), Ok(false)=>"error: not supported\n".to_string(), Err(e)=>format!("error: {e}\n") }
                     } else { "error: invalid ms\n".to_string() }
                 }
                 c if c.starts_with("battery ") => {
                     let parts: Vec<&str> = c.split_whitespace().collect();
                     if parts.len() != 2 { "error: usage battery <hidraw_path>\n".to_string() }
                     else {
-                        match crate::hidpp_transport::query_battery(parts[1]) {
+                        match crate::hidpp_transport::query_battery_any(parts[1]) {
                             Ok(Some((level,status))) => format!("level={} status={}\n", level, status),
                             Ok(None) => "none\n".to_string(),
                             Err(e) => format!("error: {e}\n"),
@@ -288,21 +316,15 @@ fn run_linux(shared: Arc<Mutex<Shared>>) -> Result<()> {
 
     println!("virtual device created, processing events...");
 
-    let mut current_profile_name = {
+    let initial_profile = {
         let s = shared.lock().unwrap();
         let dev_name = devices.first().map(|(n, _)| n.as_str()).unwrap_or("");
-        select_profile_for_device(&s.cfg, dev_name).name.clone()
+        select_profile_for_device(&s.cfg, dev_name).clone()
     };
-    let mut raw_passthrough = {
-        let s = shared.lock().unwrap();
-        let dev_name = devices.first().map(|(n, _)| n.as_str()).unwrap_or("");
-        select_profile_for_device(&s.cfg, dev_name).prof.raw_passthrough
-    };
-    let mut modifier = {
-        let s = shared.lock().unwrap();
-        let dev_name = devices.first().map(|(n, _)| n.as_str()).unwrap_or("");
-        Modifier::new(&select_profile_for_device(&s.cfg, dev_name).prof)
-    };
+    let mut current_profile_name = initial_profile.name.clone();
+    let mut raw_passthrough = initial_profile.prof.raw_passthrough;
+    let mut current_dev_cfg = initial_profile.dev_cfg.clone();
+    let mut modifier = Modifier::new_with_dpi(&initial_profile.prof, current_dev_cfg.dpi_factor());
 
     let mut dx: f64 = 0.0;
     let mut dy: f64 = 0.0;
@@ -350,6 +372,9 @@ fn run_linux(shared: Arc<Mutex<Shared>>) -> Result<()> {
         if last_reload_check.elapsed() >= std::time::Duration::from_millis(500) {
             last_reload_check = Instant::now();
             let mut s = shared.lock().unwrap();
+            // Keep the status view in sync with the devices currently grabbed by this loop.
+            // (load_shared / the IPC "reload" handler start with an empty list.)
+            s.grabbed_devices = devices.iter().map(|(n, _)| n.clone()).collect();
             let mut needs_rebuild = s.dirty;
             if s.dirty { s.dirty = false; }
             let new_mtime = std::fs::metadata(&s.config_path).and_then(|m| m.modified()).ok();
@@ -357,6 +382,7 @@ fn run_linux(shared: Arc<Mutex<Shared>>) -> Result<()> {
                 let p = s.config_path.clone();
                 if let Ok(ns) = load_shared(p) {
                     *s = ns;
+                    s.grabbed_devices = devices.iter().map(|(n, _)| n.clone()).collect();
                     needs_rebuild = true;
                     println!("config reloaded");
                 }
@@ -365,11 +391,26 @@ fn run_linux(shared: Arc<Mutex<Shared>>) -> Result<()> {
             if !s.cfg.profiles.is_empty() {
                 let prof = select_profile_for_device(&s.cfg, dev_name);
                 if needs_rebuild || prof.name != current_profile_name {
-                    modifier = Modifier::new(&prof.prof);
+                    let same_profile = prof.name == current_profile_name;
+                    current_dev_cfg = prof.dev_cfg.clone();
+                    if same_profile {
+                        // Live edits to the active profile keep EMA/smoother
+                        // history, matching original `Modifier::reconfigure`.
+                        modifier.reconfigure(&prof.prof);
+                        modifier.set_dpi_factor(current_dev_cfg.dpi_factor());
+                    } else {
+                        modifier = Modifier::new_with_dpi(&prof.prof, current_dev_cfg.dpi_factor());
+                    }
                     raw_passthrough = prof.prof.raw_passthrough;
                     current_profile_name = prof.name.clone();
                     rem_x = 0.0; rem_y = 0.0;
-                    println!("profile applied: {}", current_profile_name);
+                    println!(
+                        "profile applied: {} (dpi_factor={:.4}, time={}..{}ms)",
+                        current_profile_name,
+                        current_dev_cfg.dpi_factor(),
+                        current_dev_cfg.time_policy().min_time,
+                        current_dev_cfg.time_policy().max_time
+                    );
                 }
             }
         }
@@ -396,7 +437,14 @@ fn run_linux(shared: Arc<Mutex<Shared>>) -> Result<()> {
                 s.grabbed_devices = devices.iter().map(|(n,_)| n.clone()).collect();
                 let dev_name = devices.first().map(|(n, _)| n.as_str()).unwrap_or("");
                 let prof = select_profile_for_device(&s.cfg, dev_name);
-                modifier = Modifier::new(&prof.prof);
+                let same_profile = prof.name == current_profile_name;
+                current_dev_cfg = prof.dev_cfg.clone();
+                if same_profile {
+                    modifier.reconfigure(&prof.prof);
+                    modifier.set_dpi_factor(current_dev_cfg.dpi_factor());
+                } else {
+                    modifier = Modifier::new_with_dpi(&prof.prof, current_dev_cfg.dpi_factor());
+                }
                 raw_passthrough = prof.prof.raw_passthrough;
                 current_profile_name = prof.name.clone();
                 rem_x = 0.0; rem_y = 0.0;
@@ -445,16 +493,23 @@ fn run_linux(shared: Arc<Mutex<Shared>>) -> Result<()> {
                                 v
                             };
                             last_inst = Instant::now();
-                            // Clamp dt to avoid spikes/zero (suspend/resume, scheduler jitter)
-                            let dt_ms = if dt_ms_raw.is_finite() { dt_ms_raw.clamp(0.125, 100.0) } else { 1.0 };
+                            // DeviceConfig mirrors original DeviceSetup: time is
+                            // clamped to the configured/rate-derived window, or
+                            // fixed to 1000/polling_rate when poll_time_lock is set.
+                            let dt_ms = current_dev_cfg.effective_time_ms(dt_ms_raw);
+                            let passthrough = raw_passthrough || current_dev_cfg.disable;
                             if dx != 0.0 || dy != 0.0 {
-                                let mut out = if raw_passthrough {
+                                let mut out = if passthrough {
                                     Vec2d::new(dx, dy)
                                 } else {
-                                    modifier.modify(Vec2d::new(dx, dy), dt_ms)
+                                    modifier.modify_with_dpi(
+                                        Vec2d::new(dx, dy),
+                                        dt_ms,
+                                        current_dev_cfg.dpi_factor(),
+                                    )
                                 };
                                 if !out.x.is_finite() || !out.y.is_finite() { out = Vec2d::new(dx, dy); }
-                                let (oxf, oyf) = if raw_passthrough { (out.x, out.y) } else { (out.x + rem_x, out.y + rem_y) };
+                                let (oxf, oyf) = if passthrough { (out.x, out.y) } else { (out.x + rem_x, out.y + rem_y) };
                                 let ox = oxf.trunc() as i32;
                                 let oy = oyf.trunc() as i32;
                                 rem_x = oxf - ox as f64;

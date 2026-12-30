@@ -3,11 +3,14 @@ use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ComboBoxText, DrawingArea, Grid,
     Label, Orientation, ScrolledWindow, SpinButton, MessageDialog, DialogFlags, MessageType, ButtonsType,
 };
-use rawaccel_core::config::{find_config_path, load_config, save_config, AppConfig, AccelMode};
+use rawaccel_core::config::{
+    find_config_path, load_config, save_config, validate_accel_args, AccelArgs, AccelMode,
+    AppConfig,
+};
 use rawaccel_core::presets;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 
 fn save_config_maybe_pkexec(cfg: &AppConfig, path: &std::path::Path) -> Result<(), String> {
@@ -37,14 +40,21 @@ fn daemon_cmd(cmd: &str) -> Result<String, String> {
             Ok(mut stream) => {
                 stream.write_all(format!("{cmd}\n").as_bytes()).map_err(|e| e.to_string())?;
                 let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).map_err(|e| e.to_string())?;
-                return Ok(line.trim_end().to_string());
+                let mut out = String::new();
+                use std::io::Read;
+                reader.read_to_string(&mut out).map_err(|e| e.to_string())?;
+                return Ok(out.trim_end().to_string());
             }
             Err(e) => last_err = format!("{}: {e}", p.display()),
         }
     }
     Err(format!("socket: {last_err}"))
+}
+
+fn ui_button(label: &str) -> Button {
+    let b = Button::with_label(label);
+    b.add_css_class("btn");
+    b
 }
 
 fn show_help(parent: &ApplicationWindow, title: &str, text: &str) {
@@ -55,7 +65,10 @@ fn show_help(parent: &ApplicationWindow, title: &str, text: &str) {
 }
 
 fn help_btn(parent: &ApplicationWindow, title: &str, text: &str) -> Button {
-    let b = Button::with_label("?");
+    let b = ui_button("?");
+    b.add_css_class("help-btn");
+    b.set_valign(gtk4::Align::Center);
+    b.set_tooltip_text(Some(title));
     let p = parent.clone();
     let t = title.to_string();
     let m = text.to_string();
@@ -96,11 +109,207 @@ fn parse_mode_str(v: &str) -> Result<rawaccel_core::config::AccelMode, ()> {
     })
 }
 
+fn parse_f32_array(values: &[serde_json::Value]) -> Result<Vec<f32>, String> {
+    let mut out = Vec::with_capacity(values.len());
+    for (i, item) in values.iter().enumerate() {
+        let n = item
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| format!("LUT değeri #{i} sonlu bir sayı değil"))?;
+        let f = n as f32;
+        if !f.is_finite() {
+            return Err(format!("LUT değeri #{i} float aralığının dışında"));
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
+fn parse_lut_json(v: &serde_json::Value) -> Result<(Vec<f32>, i32), String> {
+    let (data, len) = if let Some(obj) = v.as_object() {
+        let arr = obj
+            .get("data")
+            .and_then(|d| d.as_array())
+            .ok_or_else(|| "JSON içinde 'data' dizisi yok".to_string())?;
+        let data = parse_f32_array(arr)?;
+        let len = if let Some(lv) = obj.get("length") {
+            let n = lv
+                .as_i64()
+                .ok_or_else(|| "'length' bir tam sayı olmalı".to_string())?;
+            i32::try_from(n).map_err(|_| "'length' 32-bit aralığının dışında".to_string())?
+        } else {
+            i32::try_from(data.len()).map_err(|_| "LUT çok büyük".to_string())?
+        };
+        (data, len)
+    } else if let Some(arr) = v.as_array() {
+        let data = parse_f32_array(arr)?;
+        let len = i32::try_from(data.len()).map_err(|_| "LUT çok büyük".to_string())?;
+        (data, len)
+    } else {
+        return Err("LUT JSON'u bir dizi ya da {data,length} nesnesi olmalı".to_string());
+    };
+
+    let check = AccelArgs {
+        mode: AccelMode::Lookup,
+        length: len,
+        data: data.clone(),
+        ..AccelArgs::default()
+    };
+    let errors = validate_accel_args(&check);
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok((data, len))
+}
+
+const ALL_REPORT_RATES_HZ: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
+
+fn populate_rate_combo(combo: &ComboBoxText, rates: &[u32], selected_hz: Option<u32>) {
+    let mut values: Vec<u32> = rates.iter().copied().filter(|&hz| ALL_REPORT_RATES_HZ.contains(&hz)).collect();
+    if values.is_empty() {
+        values = ALL_REPORT_RATES_HZ.to_vec();
+    }
+    values.sort_unstable();
+    values.dedup();
+    let current = combo.active_id().and_then(|s| s.parse::<u32>().ok());
+    let chosen = selected_hz
+        .filter(|hz| values.contains(hz))
+        .or_else(|| current.filter(|hz| values.contains(hz)))
+        .or_else(|| if values.contains(&1000) { Some(1000) } else { values.first().copied() });
+    combo.remove_all();
+    for hz in &values {
+        combo.append(Some(&hz.to_string()), &format!("{hz} Hz"));
+    }
+    if let Some(hz) = chosen {
+        combo.set_active_id(Some(&hz.to_string()));
+    }
+}
+
+fn update_rate_combo_from_status(combo: &ComboBoxText, selected_path: &str, status: &str) {
+    fn parse_line(line: &str) -> Option<(String, Option<u32>, Vec<u32>)> {
+        let path = line.strip_prefix("path=")?.split_whitespace().next()?.to_string();
+        let current_hz = line.find("rate_hz=").and_then(|pos| {
+            let rest = &line[pos + "rate_hz=".len()..];
+            let token = rest.split_whitespace().next()?;
+            token.strip_prefix("Some(")?.strip_suffix(')')?.parse::<u32>().ok()
+        });
+        let supported = line.find("rate_supported_hz=").map(|pos| {
+            let rest = &line[pos + "rate_supported_hz=".len()..];
+            let list = rest.split(']').next().unwrap_or("").trim_start_matches('[');
+            list.split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect::<Vec<u32>>()
+        }).unwrap_or_default();
+        Some((path, current_hz, supported))
+    }
+
+    let mut chosen: Option<(Option<u32>, Vec<u32>)> = None;
+    let mut fallback: Option<(Option<u32>, Vec<u32>)> = None;
+    for line in status.lines() {
+        let Some((path, current_hz, supported)) = parse_line(line) else { continue; };
+        if path == selected_path && (current_hz.is_some() || !supported.is_empty()) {
+            chosen = Some((current_hz, supported));
+            break;
+        }
+        if fallback.is_none() && (current_hz.is_some() || !supported.is_empty()) {
+            fallback = Some((current_hz, supported));
+        }
+    }
+    if let Some((current_hz, supported)) = chosen.or(fallback) {
+        populate_rate_combo(combo, &supported, current_hz);
+    }
+}
+
+fn make_card(title: &str) -> (GtkBox, GtkBox) {
+    let card = GtkBox::new(Orientation::Vertical, 10);
+    card.add_css_class("card");
+    let heading = Label::new(Some(title));
+    heading.set_xalign(0.0);
+    heading.add_css_class("card-title");
+    card.append(&heading);
+    let body = GtkBox::new(Orientation::Vertical, 10);
+    body.set_hexpand(true);
+    card.append(&body);
+    (card, body)
+}
+
 fn build_ui(app: &Application) {
     let provider = gtk4::CssProvider::new();
-    provider.load_from_data(
-        ".title { font-size: 20px; font-weight: 700; }         .subtitle { opacity: 0.85; margin-bottom: 4px; }         .section-title { font-weight: 700; margin-top: 8px; margin-bottom: 2px; }         .status { padding: 6px 8px; border-radius: 8px; }",
-    );
+    provider.load_from_data(r#"
+        window.background { background-color: #12141a; }
+        window { color: #e8ecf3; }
+        headerbar {
+            background-color: #171a22;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+            min-height: 46px;
+        }
+        .title { font-size: 17px; font-weight: 800; color: #f3f5f9; }
+        .badge {
+            background-color: rgba(96, 165, 250, 0.16);
+            color: #7db7ff;
+            border: 1px solid rgba(96, 165, 250, 0.35);
+            border-radius: 999px;
+            padding: 2px 10px;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        .hero-title { font-size: 27px; font-weight: 800; color: #f3f5f9; }
+        .hero-subtitle { font-size: 13px; color: #98a2b3; }
+        .config-chip {
+            background-color: rgba(255, 255, 255, 0.035);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 10px;
+            padding: 8px 12px;
+        }
+        .config-label {
+            font-size: 10px;
+            font-weight: 700;
+            color: #7f8a9c;
+        }
+        .config-path { font-size: 12px; color: #aeb7c6; }
+        .card {
+            background-color: #1a1e27;
+            border: 1px solid rgba(255, 255, 255, 0.075);
+            border-radius: 14px;
+            padding: 16px;
+        }
+        .card-title { font-size: 15px; font-weight: 700; color: #f1f4f9; }
+        .section-title { font-size: 13px; font-weight: 700; color: #cbd3df; }
+        .hint { font-size: 12px; color: #8b95a7; }
+        .field-label { font-size: 13px; color: #c5cddb; }
+        .status {
+            padding: 10px 14px;
+            border-radius: 10px;
+            background-color: rgba(96, 165, 250, 0.10);
+            border: 1px solid rgba(96, 165, 250, 0.22);
+            color: #d7e6ff;
+            font-weight: 600;
+            font-size: 13px;
+        }
+        .status-line { font-size: 13px; color: #c9d2df; }
+        .output-panel {
+            background-color: #0e1116;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 10px;
+            padding: 10px 12px;
+        }
+        .output-text {
+            font-family: monospace;
+            font-size: 12px;
+            color: #b9c6d8;
+        }
+        .btn { border-radius: 8px; padding: 6px 12px; font-size: 13px; }
+        .help-btn {
+            min-width: 20px;
+            min-height: 20px;
+            padding: 0;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        entry, spinbutton, combobox { border-radius: 8px; }
+        paned > separator { background-color: transparent; min-width: 14px; }
+    "#);
     if let Some(display) = gtk4::gdk::Display::default() {
         gtk4::style_context_add_provider_for_display(&display, &provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
@@ -108,25 +317,22 @@ fn build_ui(app: &Application) {
     let window = ApplicationWindow::builder()
         .application(app)
         .title("RawAccel - Rust Mouse")
-        .default_width(1120)
+        .default_width(1280)
         .default_height(820)
         .build();
     let hb = gtk4::HeaderBar::new();
-    let hb_title = gtk4::Label::new(Some("RawAccel (Rust)"));
+    let hb_title_box = GtkBox::new(Orientation::Horizontal, 8);
+    let hb_title = Label::new(Some("RawAccel"));
     hb_title.add_css_class("title");
-    hb.set_title_widget(Some(&hb_title));
+    let hb_badge = Label::new(Some("Rust Port"));
+    hb_badge.add_css_class("badge");
+    hb_title_box.append(&hb_title);
+    hb_title_box.append(&hb_badge);
+    hb.set_title_widget(Some(&hb_title_box));
     window.set_titlebar(Some(&hb));
 
-    let root = GtkBox::new(Orientation::Vertical, 10);
-    root.set_margin_top(14); root.set_margin_bottom(14); root.set_margin_start(14); root.set_margin_end(14);
-    let title = Label::new(Some("RawAccel (Rust Port)"));
-    title.set_halign(gtk4::Align::Start);
-    title.add_css_class("title");
-    root.append(&title);
-    let subtitle = Label::new(Some("Hızlı ayar, net durum göstergesi, evdev/uinput tabanlı Linux daemon"));
-    subtitle.set_halign(gtk4::Align::Start);
-    subtitle.add_css_class("subtitle");
-    root.append(&subtitle);
+    let root = GtkBox::new(Orientation::Vertical, 16);
+    root.set_margin_top(20); root.set_margin_bottom(22); root.set_margin_start(22); root.set_margin_end(22);
 
     let path = {
         let p = find_config_path();
@@ -140,45 +346,114 @@ fn build_ui(app: &Application) {
     };
     let cfg = Rc::new(RefCell::new(load_config(&path).unwrap_or_default()));
 
-    let info = Label::new(Some(&format!("Config: {}", path.display())));
-    info.set_xalign(0.0);
-    info.add_css_class("hint");
-    root.append(&info);
+    // Hero
+    let hero = GtkBox::new(Orientation::Horizontal, 16);
+    let hero_text = GtkBox::new(Orientation::Vertical, 3);
+    let title = Label::new(Some("RawAccel"));
+    title.set_halign(gtk4::Align::Start);
+    title.add_css_class("hero-title");
+    let subtitle = Label::new(Some("Hızlı ayar, net durum göstergesi, evdev/uinput tabanlı Linux daemon"));
+    subtitle.set_halign(gtk4::Align::Start);
+    subtitle.add_css_class("hero-subtitle");
+    hero_text.append(&title);
+    hero_text.append(&subtitle);
+    hero_text.set_hexpand(true);
+    hero.append(&hero_text);
+    let config_chip = GtkBox::new(Orientation::Vertical, 1);
+    config_chip.add_css_class("config-chip");
+    config_chip.set_halign(gtk4::Align::End);
+    config_chip.set_valign(gtk4::Align::Center);
+    let config_label = Label::new(Some("YAPILANDIRMA DOSYASI"));
+    config_label.set_xalign(1.0);
+    config_label.add_css_class("config-label");
+    let info = Label::new(Some(&path.display().to_string()));
+    info.set_xalign(1.0);
+    info.set_justify(gtk4::Justification::Right);
+    info.set_wrap(true);
+    info.set_max_width_chars(42);
+    info.add_css_class("config-path");
+    info.set_tooltip_text(Some(&path.display().to_string()));
+    config_chip.append(&config_label);
+    config_chip.append(&info);
+    hero.append(&config_chip);
+    root.append(&hero);
 
+    // Profile card
+    let (profile_card, profile_body) = make_card("Profil ve Cihaz");
     let profile_row = GtkBox::new(Orientation::Horizontal, 8);
-    profile_row.append(&Label::new(Some("Profil:")));
+    let profile_lbl = Label::new(Some("Profil"));
+    profile_lbl.add_css_class("field-label");
+    profile_row.append(&profile_lbl);
     let profile_combo = ComboBoxText::new();
+    profile_combo.set_hexpand(true);
     profile_row.append(&profile_combo);
-    let profile_name_entry = gtk4::Entry::builder().placeholder_text("yeni ad").width_chars(10).build();
+    let profile_name_entry = gtk4::Entry::builder().placeholder_text("Yeni profil adı").width_chars(14).build();
     profile_row.append(&profile_name_entry);
-    let btn_rename_profile = Button::with_label("Adlandır");
-    let btn_reload = Button::with_label("Yükle");
-    let btn_save = Button::with_label("Kaydet");
-    let btn_apply = Button::with_label("Ayarları Uygula");
+    let btn_rename_profile = ui_button("Adlandır");
+    let btn_copy_profile = ui_button("Kopyala");
+    let btn_delete_profile = ui_button("Sil");
+    btn_delete_profile.add_css_class("destructive-action");
+    profile_row.append(&btn_rename_profile);
+    profile_row.append(&btn_copy_profile);
+    profile_row.append(&btn_delete_profile);
+    profile_body.append(&profile_row);
+
+    let profile_actions = GtkBox::new(Orientation::Horizontal, 8);
+    let btn_apply = ui_button("Ayarları Uygula");
     btn_apply.add_css_class("suggested-action");
-    let btn_start_daemon = Button::with_label("Daemon Başlat (pkexec)");
-    let btn_new_preset = Button::with_label("Preset Ekle (natural)");
-    let btn_copy_profile = Button::with_label("Kopyala");
-    let btn_delete_profile = Button::with_label("Sil");
-    profile_row.append(&btn_apply); profile_row.append(&btn_save); profile_row.append(&btn_reload); profile_row.append(&btn_new_preset); profile_row.append(&btn_copy_profile); profile_row.append(&btn_rename_profile); profile_row.append(&btn_delete_profile); profile_row.append(&btn_start_daemon);
-    root.append(&profile_row);
+    let btn_save = ui_button("Kaydet");
+    let btn_reload = ui_button("Yükle");
+    let btn_new_preset = ui_button("Preset Ekle (natural)");
+    let btn_start_daemon = ui_button("Daemon Başlat (pkexec)");
+    profile_actions.append(&btn_apply);
+    profile_actions.append(&btn_save);
+    profile_actions.append(&btn_reload);
+    profile_actions.append(&btn_new_preset);
+    let actions_spacer = GtkBox::new(Orientation::Horizontal, 0);
+    actions_spacer.set_hexpand(true);
+    profile_actions.append(&actions_spacer);
+    profile_actions.append(&btn_start_daemon);
+    profile_body.append(&profile_actions);
+
+    let dev_row = GtkBox::new(Orientation::Horizontal, 8);
+    let dev_lbl = Label::new(Some("Cihaz eşleşmesi (ad/id)"));
+    dev_lbl.add_css_class("field-label");
+    dev_row.append(&dev_lbl);
+    let device_match_entry = gtk4::Entry::builder().placeholder_text("örn. Logitech (boş = aktif profil)").hexpand(true).build();
+    dev_row.append(&device_match_entry);
+    dev_row.append(&help_btn(&window, "Cihaz eşleşme", "Bu profilin hangi mouse için kullanılacağını belirler. Mouse adı/id içinde bu yazı geçerse bu profil seçilir. Boş bırakırsan aktif profil kullanılır.\nÇocuk anlatımı: Bu ayar hangi mouse'a ait?"));
+    profile_body.append(&dev_row);
+    root.append(&profile_card);
 
     let status = Label::new(Some("Hazır"));
     status.set_xalign(0.0);
+    status.set_wrap(true);
     status.add_css_class("status");
     root.append(&status);
 
-    let btn_refresh_status = Button::with_label("Durum Yenile");
-    let btn_install_service = Button::with_label("Servisi Kur/Etkinleştir (pkexec)");
+    let left = GtkBox::new(Orientation::Vertical, 14);
+    let right = GtkBox::new(Orientation::Vertical, 14);
+    left.set_hexpand(true); right.set_hexpand(true);
+    left.set_size_request(560, -1); right.set_size_request(420, -1);
+    let main_paned = gtk4::Paned::new(Orientation::Horizontal);
+    main_paned.set_start_child(Some(&left));
+    main_paned.set_end_child(Some(&right));
+    main_paned.set_position(720);
+    main_paned.set_resize_start_child(true);
+    main_paned.set_resize_end_child(true);
+    main_paned.set_shrink_start_child(false);
+    main_paned.set_shrink_end_child(false);
+    main_paned.set_wide_handle(true);
+    main_paned.set_vexpand(true);
+    root.append(&main_paned);
 
-
-
-    let grid = Grid::builder().row_spacing(6).column_spacing(8).build();
-    let mut row = 0i32;
-
+    // Shared grid helpers
     fn add_row<W: IsA<gtk4::Widget>>(grid: &Grid, row: i32, label: &str, widget: &W, help: &str, win: &ApplicationWindow) {
-        let l = Label::new(Some(label)); l.set_xalign(0.0);
+        let l = Label::new(Some(label));
+        l.set_xalign(0.0);
+        l.add_css_class("field-label");
         grid.attach(&l, 0, row, 1, 1);
+        widget.set_hexpand(true);
         grid.attach(widget, 1, row, 1, 1);
         grid.attach(&help_btn(win, label, help), 2, row, 1, 1);
     }
@@ -193,6 +468,11 @@ fn build_ui(app: &Application) {
         add_row(grid, row, label, &s, help, win);
         s
     }
+
+    // Basic settings card
+    let grid = Grid::builder().row_spacing(9).column_spacing(12).build();
+    grid.set_hexpand(true);
+    let mut row = 0i32;
 
     let raw_passthrough = CheckButton::with_label("Açık (ivmeyi tamamen kapat)");
     add_row(&grid, row, "İvme Kapalı (Raw Passthrough)", &raw_passthrough,
@@ -216,7 +496,7 @@ fn build_ui(app: &Application) {
 
     let rotation = add_spin(&grid, row, "Rotation (derece)", -360.0, 360.0, 1.0, 0.0, 2,
         "Mouse hareketini döndürür. Örn 10 derece sağa yatırır.\nÇocuk anlatımı: Mouse yönünü hafif çevirir.", &window); row+=1;
-    let snap = add_spin(&grid, row, "Snap (derece)", 0.0, 90.0, 1.0, 0.0, 2,
+    let snap = add_spin(&grid, row, "Snap (derece)", 0.0, 45.0, 1.0, 0.0, 2,
         "Çok küçük açılı hareketleri yatay/dikey yöne yapıştırır.\nÇocuk anlatımı: Çizgiyi düz tutmaya yardım eder.", &window); row+=1;
 
     let limit = add_spin(&grid, row, "Limit", 0.0, 100.0, 0.05, 1.5, 3,
@@ -226,29 +506,50 @@ fn build_ui(app: &Application) {
     let output_offset = add_spin(&grid, row, "Output Offset", 0.0, 100.0, 0.1, 0.0, 2,
         "İvme başladıktan sonra çıkışa eklenen temel değer.\nÇocuk anlatımı: İvme başlayınca ek başlangıç itişi.", &window); row+=1;
 
-    // Mode-specific settings
-    let classic_box = GtkBox::new(Orientation::Vertical, 6);
-    let classic_grid = Grid::builder().row_spacing(6).column_spacing(8).build();
+    let gain = CheckButton::with_label("Açık (önerilen)");
+    add_row(&grid, row, "Gain Mode", &gain,
+        "Gain açıkken ivme daha yumuşak/modern şekilde hesaplanır (RawAccel gain modu). Kapalıysa legacy davranış.\nÇocuk anlatımı: Daha düzgün çalışan hesaplama açık olsun mu?", &window); row+=1;
+
+    let y_same = CheckButton::with_label("Açık (X ile aynı)");
+    y_same.set_active(true);
+    add_row(&grid, row, "Y ekseni X ile aynı", &y_same,
+        "Açıkken Y ekseni X ile aynı ayarları kullanır. Kapalıysa aşağıdaki Y alanları kullanılır.\nÇocuk anlatımı: Yukarı-aşağı hareket sağ-sol ile aynı olsun mu?", &window); row+=1;
+
+    let speed_min = add_spin(&grid, row, "Speed Min", 0.0, 100000.0, 1.0, 0.0, 2,
+        "Çıkış hızı bunun altına düşerse yükseltilir.\nÇocuk anlatımı: Çok yavaş çıkmasın.", &window); row+=1;
+    let speed_max = add_spin(&grid, row, "Speed Max", 0.0, 100000.0, 1.0, 0.0, 2,
+        "Çıkış hızı bunun üstüne çıkarsa kısılır. 0 = kapalı.\nÇocuk anlatımı: Çok uçmasın.", &window);
+
+    let (base_card, base_body) = make_card("Temel Ayarlar");
+    base_body.append(&grid);
+    left.append(&base_card);
+
+    // Classic
+    let (classic_box, classic_body) = make_card("Classic Ayarları");
+    let classic_grid = Grid::builder().row_spacing(9).column_spacing(12).build();
+    classic_grid.set_hexpand(true);
     let accel = add_spin(&classic_grid, 0, "Acceleration (classic)", 0.0, 20.0, 0.001, 0.005, 4,
         "Classic modda ivmenin ne kadar güçlü olduğunu belirler. Değer büyüdükçe hızlı hareketlerde daha çok hız artar.\nÇocuk anlatımı: Mouse'u hızlı çekince ne kadar ekstra hızlanacağı (sadece Classic).", &window);
     let exponent = add_spin(&classic_grid, 1, "Exponent (classic)", 0.01, 10.0, 0.01, 2.0, 3,
         "Classic modda eğrinin şeklini değiştirir. 2 yaygın değerdir. Büyük değer hızlı hareketleri daha çok etkiler.\nÇocuk anlatımı: Hızlanmanın şekli (sadece Classic).", &window);
-    classic_box.append(&Label::new(Some("Classic ayarları")));
-    classic_box.append(&classic_grid);
-    root.append(&classic_box);
+    classic_body.append(&classic_grid);
+    left.append(&classic_box);
 
-    let power_box = GtkBox::new(Orientation::Vertical, 6);
-    let power_grid = Grid::builder().row_spacing(6).column_spacing(8).build();
+    // Power
+    let (power_box, power_body) = make_card("Power Ayarları");
+    let power_grid = Grid::builder().row_spacing(9).column_spacing(12).build();
+    power_grid.set_hexpand(true);
     let scale = add_spin(&power_grid, 0, "Scale (power)", 0.01, 100.0, 0.01, 1.0, 3,
         "Power modunda eğrinin ölçeğini ayarlar.\nÇocuk anlatımı: Power modunun güç düğmesi.", &window);
     let power_exp = add_spin(&power_grid, 1, "Exponent (power)", 0.0001, 5.0, 0.001, 0.05, 4,
         "Power modunda eğrinin ne kadar sert büyüdüğünü ayarlar.\nÇocuk anlatımı: Power modunda hızlanma ne kadar keskin olsun.", &window);
-    power_box.append(&Label::new(Some("Power ayarları")));
-    power_box.append(&power_grid);
-    root.append(&power_box);
+    power_body.append(&power_grid);
+    left.append(&power_box);
 
-    let adv_box = GtkBox::new(Orientation::Vertical, 6);
-    let adv_grid = Grid::builder().row_spacing(6).column_spacing(8).build();
+    // Advanced + LUT
+    let (adv_box, adv_body) = make_card("Gelişmiş Mod Ayarları (natural / jump / synchronous)");
+    let adv_grid = Grid::builder().row_spacing(9).column_spacing(12).build();
+    adv_grid.set_hexpand(true);
     let decay_rate = add_spin(&adv_grid, 0, "Decay Rate", 0.0, 10.0, 0.001, 0.1, 4,
         "Natural/Synchronous modlarında ivmenin toparlanma hızını etkiler.\nÇocuk anlatımı: Hızlanma ne kadar çabuk normalleşsin.", &window);
     let gamma = add_spin(&adv_grid, 1, "Gamma", 0.0, 10.0, 0.01, 1.0, 3,
@@ -259,21 +560,24 @@ fn build_ui(app: &Application) {
         "Jump/Synchronous geçiş yumuşatma değeri.\nÇocuk anlatımı: Geçiş yumuşak mı sert mi.", &window);
     let sync_speed = add_spin(&adv_grid, 4, "Sync Speed", 0.0, 100.0, 0.1, 5.0, 2,
         "Synchronous modunda hedef hız.\nÇocuk anlatımı: Senkron modun hız ayarı.", &window);
-    adv_box.append(&Label::new(Some("Gelişmiş mod ayarları (natural/jump/synchronous)")));
-    adv_box.append(&adv_grid);
+    adv_body.append(&adv_grid);
     let lut_row = GtkBox::new(Orientation::Horizontal, 8);
-    lut_row.append(&Label::new(Some("LUT JSON dosyası:")));
+    let lut_lbl = Label::new(Some("LUT JSON dosyası"));
+    lut_lbl.add_css_class("field-label");
+    lut_row.append(&lut_lbl);
     let lut_path = gtk4::Entry::builder().placeholder_text("/path/to/lookup.json").hexpand(true).build();
     lut_row.append(&lut_path);
-    let btn_lut_load = Button::with_label("LUT Yükle");
-    let btn_lut_export = Button::with_label("LUT Dışa Aktar");
+    let btn_lut_load = ui_button("LUT Yükle");
+    let btn_lut_export = ui_button("LUT Dışa Aktar");
     lut_row.append(&btn_lut_load);
     lut_row.append(&btn_lut_export);
-    adv_box.append(&lut_row);
-    root.append(&adv_box);
+    adv_body.append(&lut_row);
+    left.append(&adv_box);
 
-    let y_box = GtkBox::new(Orientation::Vertical, 6);
-    let y_grid = Grid::builder().row_spacing(6).column_spacing(8).build();
+    // Y axis
+    let (y_box, y_body) = make_card("Y Ekseni Ayarları (X ile aynı kapalıyken)");
+    let y_grid = Grid::builder().row_spacing(9).column_spacing(12).build();
+    y_grid.set_hexpand(true);
     let y_accel = add_spin(&y_grid, 0, "Y Accel (classic)", 0.0, 20.0, 0.001, 0.005, 4,
         "Y ekseni için classic ivme değeri (X ile aynı kapalıyken kullanılır).", &window);
     let y_exponent = add_spin(&y_grid, 1, "Y Exponent (classic)", 0.01, 10.0, 0.01, 2.0, 3,
@@ -288,66 +592,132 @@ fn build_ui(app: &Application) {
         "Y ekseni input offset.", &window);
     let y_output_offset = add_spin(&y_grid, 6, "Y Output Offset", 0.0, 100.0, 0.1, 0.0, 2,
         "Y ekseni output offset.", &window);
-    y_box.append(&Label::new(Some("Y ekseni ayarları (X ile aynı kapalıyken)")));
-    y_box.append(&y_grid);
-    root.append(&y_box);
+    y_body.append(&y_grid);
+    left.append(&y_box);
 
-    let gain = CheckButton::with_label("Açık (önerilen)");
-    add_row(&grid, row, "Gain Mode", &gain,
-        "Gain açıkken ivme daha yumuşak/modern şekilde hesaplanır (RawAccel gain modu). Kapalıysa legacy davranış.\nÇocuk anlatımı: Daha düzgün çalışan hesaplama açık olsun mu?", &window); row+=1;
+    // Curve preview card
+    let (preview_card, preview_body) = make_card("Eğri Önizleme");
+    let preview_hint = Label::new(Some("Hız arttıkça kazancın değişimi — ayarlarla anında güncellenir"));
+    preview_hint.set_xalign(0.0);
+    preview_hint.set_wrap(true);
+    preview_hint.add_css_class("hint");
+    preview_body.append(&preview_hint);
+    let drawing = DrawingArea::new();
+    drawing.set_content_width(440);
+    drawing.set_content_height(300);
+    drawing.set_hexpand(true);
+    drawing.set_vexpand(true);
+    preview_body.append(&drawing);
+    right.append(&preview_card);
 
-    let y_same = CheckButton::with_label("Açık (X ile aynı)");
-    y_same.set_active(true);
-    add_row(&grid, row, "Y ekseni X ile aynı", &y_same,
-        "Açıkken Y ekseni X ile aynı ayarları kullanır. Kapalıysa aşağıdaki Y alanları kullanılır.\nÇocuk anlatımı: Yukarı-aşağı hareket sağ-sol ile aynı olsun mu?", &window); row+=1;
-
-    let speed_min = add_spin(&grid, row, "Speed Min", 0.0, 100000.0, 1.0, 0.0, 2,
-        "Çıkış hızı bunun altına düşerse yükseltilir.\nÇocuk anlatımı: Çok yavaş çıkmasın.", &window); row+=1;
-    let speed_max = add_spin(&grid, row, "Speed Max", 0.0, 100000.0, 1.0, 0.0, 2,
-        "Çıkış hızı bunun üstüne çıkarsa kısılır. 0 = kapalı.\nÇocuk anlatımı: Çok uçmasın.", &window); row+=1;
-
-    let main_row = GtkBox::new(Orientation::Horizontal, 16);
-    let left = GtkBox::new(Orientation::Vertical, 8);
-    let right = GtkBox::new(Orientation::Vertical, 8);
-    left.append(&grid);
-    main_row.append(&left);
-    main_row.append(&right);
-    let main_frame = gtk4::Frame::new(Some("Ayarlar ve Grafik"));
-    let main_frame_box = GtkBox::new(Orientation::Vertical, 8);
-    main_frame_box.set_margin_top(8); main_frame_box.set_margin_bottom(8); main_frame_box.set_margin_start(8); main_frame_box.set_margin_end(8);
-    main_frame_box.append(&main_row);
-    main_frame.set_child(Some(&main_frame_box));
-    root.append(&main_frame);
-
-    let status_frame = gtk4::Frame::new(Some("Durum"));
-    let status_box = GtkBox::new(Orientation::Vertical, 6);
-    status_box.set_margin_top(8); status_box.set_margin_bottom(8); status_box.set_margin_start(8); status_box.set_margin_end(8);
-
+    // Status card
+    let (status_frame, status_box) = make_card("Durum");
     let status_daemon = Label::new(Some("Daemon: bilinmiyor"));
     status_daemon.set_xalign(0.0);
+    status_daemon.set_wrap(true);
+    status_daemon.set_max_width_chars(52);
+    status_daemon.add_css_class("status-line");
     status_box.append(&status_daemon);
 
     let status_service = Label::new(Some("Servis: bilinmiyor"));
     status_service.set_xalign(0.0);
+    status_service.set_wrap(true);
+    status_service.set_max_width_chars(52);
+    status_service.add_css_class("status-line");
     status_box.append(&status_service);
 
     let status_config = Label::new(Some("Config: bilinmiyor"));
     status_config.set_xalign(0.0);
     status_config.set_wrap(true);
+    status_config.set_max_width_chars(52);
+    status_config.add_css_class("status-line");
     status_box.append(&status_config);
 
     let status_devices = Label::new(Some("Cihazlar: bilinmiyor"));
     status_devices.set_xalign(0.0);
     status_devices.set_wrap(true);
+    status_devices.set_max_width_chars(52);
     status_devices.set_selectable(true);
+    status_devices.add_css_class("status-line");
     status_box.append(&status_devices);
 
+    let btn_refresh_status = ui_button("Durum Yenile");
+    let btn_install_service = ui_button("Servisi Kur/Etkinleştir (pkexec)");
     let row_status = GtkBox::new(Orientation::Horizontal, 8);
     row_status.append(&btn_refresh_status);
     row_status.append(&btn_install_service);
     status_box.append(&row_status);
-    status_frame.set_child(Some(&status_box));
-    right.append(&status_frame);
+    left.append(&status_frame);
+
+    // HID++ card
+    let (hidpp_card, hidpp_box) = make_card("HID++ / Cihaz Araçları");
+    let btn_hidpp = ui_button("HID++ Durumunu Getir");
+    let btn_daemon_ping = ui_button("Daemon Ping");
+    let hidpp_row = GtkBox::new(Orientation::Horizontal, 8);
+    hidpp_row.append(&btn_daemon_ping);
+    hidpp_row.append(&btn_hidpp);
+    hidpp_box.append(&hidpp_row);
+
+    let hidraw_lbl = Label::new(Some("HIDRAW"));
+    hidraw_lbl.add_css_class("field-label");
+    let hidraw_combo = ComboBoxText::new();
+    hidraw_combo.append(Some("/dev/hidraw0"), "/dev/hidraw0");
+    hidraw_combo.set_active_id(Some("/dev/hidraw0"));
+    hidraw_combo.set_hexpand(true);
+    let btn_scan = ui_button("Cihazları Tara");
+    let hidraw_row = GtkBox::new(Orientation::Horizontal, 8);
+    hidraw_row.append(&hidraw_lbl);
+    hidraw_row.append(&hidraw_combo);
+    hidraw_row.append(&btn_scan);
+    hidpp_box.append(&hidraw_row);
+
+    let dpi_lbl = Label::new(Some("DPI"));
+    dpi_lbl.add_css_class("field-label");
+    let dpi_spin = SpinButton::with_range(100.0, 32000.0, 50.0);
+    dpi_spin.set_value(800.0);
+    dpi_spin.set_hexpand(true);
+    disable_scroll_spin(&dpi_spin);
+    let btn_set_dpi = ui_button("DPI Uygula");
+    let btn_battery = ui_button("Battery Oku");
+    let hidpp_dpi_row = GtkBox::new(Orientation::Horizontal, 8);
+    hidpp_dpi_row.append(&dpi_lbl);
+    hidpp_dpi_row.append(&dpi_spin);
+    hidpp_dpi_row.append(&btn_set_dpi);
+    hidpp_dpi_row.append(&btn_battery);
+    hidpp_box.append(&hidpp_dpi_row);
+
+    let rate_lbl = Label::new(Some("Rate"));
+    rate_lbl.add_css_class("field-label");
+    let rate_combo = ComboBoxText::new();
+    populate_rate_combo(&rate_combo, &ALL_REPORT_RATES_HZ, Some(1000));
+    rate_combo.set_hexpand(true);
+    let btn_set_rate = ui_button("Rate Uygula");
+    let hidpp_rate_row = GtkBox::new(Orientation::Horizontal, 8);
+    hidpp_rate_row.append(&rate_lbl);
+    hidpp_rate_row.append(&rate_combo);
+    hidpp_rate_row.append(&btn_set_rate);
+    hidpp_box.append(&hidpp_rate_row);
+
+    let hidpp_out_title = Label::new(Some("Çıktı"));
+    hidpp_out_title.set_xalign(0.0);
+    hidpp_out_title.add_css_class("section-title");
+    hidpp_box.append(&hidpp_out_title);
+    let output_panel = GtkBox::new(Orientation::Vertical, 4);
+    output_panel.add_css_class("output-panel");
+    let hidpp_out = Label::new(Some("HID++ durumunu görmek için \"HID++ Durumunu Getir\" düğmesine bas."));
+    hidpp_out.set_xalign(0.0);
+    hidpp_out.set_hexpand(true);
+    hidpp_out.set_selectable(true);
+    hidpp_out.set_wrap(true);
+    hidpp_out.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    hidpp_out.set_max_width_chars(52);
+    hidpp_out.add_css_class("output-text");
+    output_panel.append(&hidpp_out);
+    hidpp_box.append(&output_panel);
+    right.append(&hidpp_card);
+
+    let scroll = ScrolledWindow::builder().child(&root).vexpand(true).build();
+    window.set_child(Some(&scroll));
 
     // daemon status polling (manual button for simplicity)
     {
@@ -360,33 +730,33 @@ fn build_ui(app: &Application) {
 
         let refresh_status = std::rc::Rc::new(move || {
             match daemon_cmd("active") {
-                Ok(r) => status_daemon_c.set_markup(&format!("<span foreground='green'><b>●</b></span> Daemon: aktif (profil: {})", gtk4::glib::markup_escape_text(&r))),
-                Err(e) => status_daemon_c.set_markup(&format!("<span foreground='red'><b>●</b></span> Daemon: kapalı ({})", gtk4::glib::markup_escape_text(&e))),
+                Ok(r) => status_daemon_c.set_markup(&format!("<span foreground='#34d399'><b>●</b></span> Daemon: aktif (profil: {})", gtk4::glib::markup_escape_text(&r))),
+                Err(e) => status_daemon_c.set_markup(&format!("<span foreground='#f87171'><b>●</b></span> Daemon: kapalı ({})", gtk4::glib::markup_escape_text(&e))),
             }
             let svc = std::process::Command::new("bash").arg("-lc").arg("systemctl is-active rawaccel-rust.service 2>/dev/null || true").output();
             let svc_s = svc.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
             if svc_s == "active" {
-                status_service_c.set_markup("<span foreground='green'><b>●</b></span> Servis: aktif");
+                status_service_c.set_markup("<span foreground='#34d399'><b>●</b></span> Servis: aktif");
             } else {
                 let txt = if svc_s.is_empty() { "bilinmiyor".to_string() } else { svc_s };
-                status_service_c.set_markup(&format!("<span foreground='red'><b>●</b></span> Servis: {}", gtk4::glib::markup_escape_text(&txt)));
+                status_service_c.set_markup(&format!("<span foreground='#f87171'><b>●</b></span> Servis: {}", gtk4::glib::markup_escape_text(&txt)));
             }
             let p = find_config_path();
             let exists = p.exists();
-            let color = if exists { "green" } else { "red" };
+            let color = if exists { "#34d399" } else { "#f87171" };
             status_config_c.set_markup(&format!("<span foreground='{}'><b>●</b></span> Config: {}", color, gtk4::glib::markup_escape_text(&p.display().to_string())));
 
             match daemon_cmd("devices") {
                 Ok(r) => {
                     let txt = r.trim();
                     if txt.is_empty() || txt == "none" {
-                        status_devices_c.set_markup("<span foreground='red'><b>●</b></span> Yakalanan cihaz: yok");
+                        status_devices_c.set_markup("<span foreground='#f87171'><b>●</b></span> Yakalanan cihaz: yok");
                     } else {
-                        status_devices_c.set_markup(&format!("<span foreground='green'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(txt)));
+                        status_devices_c.set_markup(&format!("<span foreground='#34d399'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(txt)));
                     }
                 }
                 Err(e) => {
-                    status_devices_c.set_markup(&format!("<span foreground='red'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(&e)));
+                    status_devices_c.set_markup(&format!("<span foreground='#f87171'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(&e)));
                 }
             }
         });
@@ -409,75 +779,6 @@ fn build_ui(app: &Application) {
             status_c2.set_text("Servis kurulumu istendi (pkexec). Şifreyi onaylayın, sonra Durum Yenile'ye basın.");
         });
     }
-
-
-
-    let dev_row = GtkBox::new(Orientation::Horizontal, 8);
-    dev_row.append(&Label::new(Some("Cihaz eşleşme (ad/id):")));
-    let device_match_entry = gtk4::Entry::builder().placeholder_text("örn. Logitech").build();
-    dev_row.append(&device_match_entry);
-    dev_row.append(&help_btn(&window, "Cihaz eşleşme", "Bu profilin hangi mouse için kullanılacağını belirler. Mouse adı/id içinde bu yazı geçerse bu profil seçilir. Boş bırakırsan aktif profil kullanılır.\nÇocuk anlatımı: Bu ayar hangi mouse'a ait?"));
-    root.append(&dev_row);
-
-    let hidpp_frame = gtk4::Frame::new(Some("HID++ / Cihaz Araçları (Gelişmiş)"));
-    let hidpp_box = GtkBox::new(Orientation::Vertical, 8);
-    hidpp_box.set_margin_top(8); hidpp_box.set_margin_bottom(8); hidpp_box.set_margin_start(8); hidpp_box.set_margin_end(8);
-
-    let hidpp_row = GtkBox::new(Orientation::Horizontal, 8);
-    let btn_hidpp = Button::with_label("HID++ Durumunu Getir");
-    let btn_daemon_ping = Button::with_label("Daemon Ping");
-    hidpp_row.append(&btn_daemon_ping); hidpp_row.append(&btn_hidpp);
-    hidpp_box.append(&hidpp_row);
-
-    let hidpp_set_row = GtkBox::new(Orientation::Horizontal, 8);
-    hidpp_set_row.append(&Label::new(Some("HIDRAW:")));
-    let hidraw_combo = ComboBoxText::new();
-    hidraw_combo.append_text("/dev/hidraw0");
-    hidraw_combo.set_active(Some(0));
-    hidpp_set_row.append(&hidraw_combo);
-    let btn_scan = Button::with_label("Cihazları Tara");
-    hidpp_set_row.append(&btn_scan);
-    hidpp_set_row.append(&Label::new(Some("DPI:")));
-    let dpi_spin = SpinButton::with_range(100.0, 32000.0, 50.0);
-    dpi_spin.set_value(800.0);
-    disable_scroll_spin(&dpi_spin);
-    hidpp_set_row.append(&dpi_spin);
-    let btn_set_dpi = Button::with_label("DPI Uygula");
-    hidpp_set_row.append(&btn_set_dpi);
-    hidpp_set_row.append(&Label::new(Some("Rate ms:")));
-    let rate_spin = SpinButton::with_range(1.0, 8.0, 1.0);
-    rate_spin.set_value(1.0);
-    disable_scroll_spin(&rate_spin);
-    hidpp_set_row.append(&rate_spin);
-    let btn_set_rate = Button::with_label("Rate Uygula");
-    hidpp_set_row.append(&btn_set_rate);
-    let btn_battery = Button::with_label("Battery Oku");
-    hidpp_set_row.append(&btn_battery);
-    hidpp_box.append(&hidpp_set_row);
-
-    let hidpp_out_title = Label::new(Some("Çıktı:"));
-    hidpp_out_title.set_xalign(0.0);
-    hidpp_out_title.add_css_class("section-title");
-    hidpp_box.append(&hidpp_out_title);
-    let hidpp_out = Label::new(Some("")); hidpp_out.set_xalign(0.0); hidpp_out.set_selectable(true); hidpp_out.set_wrap(true);
-    hidpp_box.append(&hidpp_out);
-    hidpp_frame.set_child(Some(&hidpp_box));
-    root.append(&hidpp_frame);
-
-    // Curve preview (right side)
-    let curve_title = Label::new(Some("Eğri önizleme (hız -> kazanç)"));
-    curve_title.set_xalign(0.0);
-    right.append(&curve_title);
-    let drawing = DrawingArea::new();
-    drawing.set_content_width(520);
-    drawing.set_content_height(320);
-    drawing.set_hexpand(true);
-    drawing.set_vexpand(true);
-    right.append(&drawing);
-
-
-    let scroll = ScrolledWindow::builder().child(&root).vexpand(true).build();
-    window.set_child(Some(&scroll));
 
     fn refresh_combo(combo: &ComboBoxText, cfg: &AppConfig) {
         combo.remove_all();
@@ -828,7 +1129,9 @@ fn build_ui(app: &Application) {
             let c = cfg_c.borrow();
             let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
             if let Some(p) = c.profiles.iter().find(|p| p.name == name) {
-                let obj = serde_json::json!({"length": p.prof.accel_x.length, "data": p.prof.accel_x.data});
+                let len = p.prof.accel_x.length.max(0) as usize;
+                let data = &p.prof.accel_x.data[..len.min(p.prof.accel_x.data.len())];
+                let obj = serde_json::json!({"length": len.min(rawaccel_core::config::LUT_RAW_DATA_CAPACITY), "data": data});
                 match serde_json::to_string_pretty(&obj) {
                     Ok(txt) => match std::fs::write(path.trim(), txt) {
                         Ok(_) => status_c.set_text("✅ LUT dışa aktarıldı."),
@@ -854,32 +1157,22 @@ fn build_ui(app: &Application) {
                     // Accept either {"data":[...], "length":N} or raw array [x1,y1,...]
                     let parsed: Result<serde_json::Value, _> = serde_json::from_str(&txt);
                     match parsed {
-                        Ok(v) => {
-                            let (data, len) = if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
-                                let data: Vec<f32> = arr.iter().filter_map(|n| n.as_f64().map(|x| x as f32)).collect();
-                                let len = v.get("length").and_then(|n| n.as_i64()).unwrap_or(data.len() as i64) as i32;
-                                (data, len)
-                            } else if let Some(arr) = v.as_array() {
-                                let data: Vec<f32> = arr.iter().filter_map(|n| n.as_f64().map(|x| x as f32)).collect();
-                                let len = data.len() as i32;
-                                (data, len)
-                            } else { (Vec::<f32>::new(), 0) };
-                            if data.len() < 4 || len < 4 {
-                                status_c.set_text("❌ LUT verisi geçersiz (en az 2 nokta gerekir).");
-                                return;
+                        Ok(v) => match parse_lut_json(&v) {
+                            Ok((data, len)) => {
+                                let mut c = cfg_c.borrow_mut();
+                                let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
+                                if let Some(p) = c.profiles.iter_mut().find(|p| p.name == name) {
+                                    p.prof.accel_x.data = data.clone();
+                                    p.prof.accel_x.length = len;
+                                    p.prof.accel_y.data = data;
+                                    p.prof.accel_y.length = len;
+                                    status_c.set_text("✅ LUT yüklendi (profile kaydetmeyi unutma).");
+                                } else {
+                                    status_c.set_text("❌ Profil bulunamadı.");
+                                }
                             }
-                            let mut c = cfg_c.borrow_mut();
-                            let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
-                            if let Some(p) = c.profiles.iter_mut().find(|p| p.name == name) {
-                                p.prof.accel_x.data = data.clone();
-                                p.prof.accel_x.length = len;
-                                p.prof.accel_y.data = data;
-                                p.prof.accel_y.length = len;
-                                status_c.set_text("✅ LUT yüklendi (profile kaydetmeyi unutma).");
-                            } else {
-                                status_c.set_text("❌ Profil bulunamadı.");
-                            }
-                        }
+                            Err(e) => status_c.set_text(&format!("❌ LUT verisi geçersiz: {e}")),
+                        },
                         Err(e) => status_c.set_text(&format!("❌ LUT JSON parse hatası: {e}")),
                     }
                 }
@@ -889,8 +1182,17 @@ fn build_ui(app: &Application) {
     }
     {
         let out = hidpp_out.clone();
+        let rc = rate_combo.clone();
+        let he = hidraw_combo.clone();
         btn_hidpp.connect_clicked(move |_| {
-            match daemon_cmd("hidpp-status") { Ok(r) => out.set_text(&r), Err(e) => out.set_text(&format!("Hata: {e}")) }
+            match daemon_cmd("hidpp-status") {
+                Ok(r) => {
+                    let path = he.active_id().map(|s| s.to_string()).unwrap_or_default();
+                    update_rate_combo_from_status(&rc, &path, &r);
+                    out.set_text(&r);
+                }
+                Err(e) => out.set_text(&format!("Hata: {e}")),
+            }
         });
     }
     {
@@ -898,7 +1200,7 @@ fn build_ui(app: &Application) {
         let he = hidraw_combo.clone();
         let ds = dpi_spin.clone();
         btn_set_dpi.connect_clicked(move |_| {
-            let path = he.active_text().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
+            let path = he.active_id().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
             let dpi = ds.value() as u16;
             match daemon_cmd(&format!("set-dpi {} {}", path, dpi)) {
                 Ok(r) => status_c.set_text(&format!("DPI: {r}")),
@@ -909,12 +1211,12 @@ fn build_ui(app: &Application) {
     {
         let status_c = status.clone();
         let he = hidraw_combo.clone();
-        let rs = rate_spin.clone();
+        let rc = rate_combo.clone();
         btn_set_rate.connect_clicked(move |_| {
-            let path = he.active_text().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
-            let ms = rs.value() as u8;
-            match daemon_cmd(&format!("set-rate {} {}", path, ms)) {
-                Ok(r) => status_c.set_text(&format!("Rate: {r}")),
+            let path = he.active_id().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
+            let hz = rc.active_id().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1000);
+            match daemon_cmd(&format!("set-rate-hz {} {}", path, hz)) {
+                Ok(r) => status_c.set_text(&format!("Rate {hz} Hz: {r}")),
                 Err(e) => status_c.set_text(&format!("Rate hata: {e}")),
             }
         });
@@ -923,7 +1225,7 @@ fn build_ui(app: &Application) {
         let out = hidpp_out.clone();
         let he = hidraw_combo.clone();
         btn_battery.connect_clicked(move |_| {
-            let path = he.active_text().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
+            let path = he.active_id().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
             match daemon_cmd(&format!("battery {}", path)) {
                 Ok(r) => out.set_text(&format!("Battery: {r}")),
                 Err(e) => out.set_text(&format!("Battery hata: {e}")),
@@ -937,13 +1239,38 @@ fn build_ui(app: &Application) {
             match daemon_cmd("hidraw") {
                 Ok(r) => {
                     hc.remove_all();
-                    let mut any=false;
+                    let mut first_id: Option<String> = None;
+                    let mut preferred_id: Option<String> = None;
                     for line in r.lines() {
                         let p = line.split_whitespace().next().unwrap_or("").trim();
-                        if p.starts_with("/dev/hidraw") { hc.append_text(p); any=true; }
+                        if !p.starts_with("/dev/hidraw") { continue; }
+                        let name = line
+                            .split_once("name=")
+                            .map(|(_, n)| n.trim())
+                            .unwrap_or("");
+                        let label = if name.is_empty() {
+                            p.to_string()
+                        } else {
+                            format!("{}  —  {}", p, name)
+                        };
+                        if first_id.is_none() { first_id = Some(p.to_string()); }
+                        // Prefer the actual peripheral node ("Logitech PRO X 2")
+                        // over the generic receiver shell nodes ("Logitech USB
+                        // Receiver"), which reject HID++ writes with EPIPE.
+                        if preferred_id.is_none()
+                            && !name.is_empty()
+                            && !name.to_ascii_lowercase().contains("receiver")
+                        {
+                            preferred_id = Some(p.to_string());
+                        }
+                        hc.append(Some(p), &label);
                     }
-                    if !any { hc.append_text("/dev/hidraw0"); }
-                    hc.set_active(Some(0));
+                    if let Some(id) = preferred_id.or(first_id) {
+                        hc.set_active_id(Some(&id));
+                    } else {
+                        hc.append(Some("/dev/hidraw0"), "/dev/hidraw0");
+                        hc.set_active_id(Some("/dev/hidraw0"));
+                    }
                     status_c.set_text("HIDRAW cihazları tarandı.");
                 }
                 Err(e) => status_c.set_text(&format!("Tarama hata: {e}")),
@@ -966,8 +1293,25 @@ fn build_ui(app: &Application) {
         drawing.set_draw_func(move |area, cr, _w, _h| {
             let width = area.content_width() as f64;
             let height = area.content_height() as f64;
-            let _ = cr.set_source_rgb(0.96, 0.96, 0.96);
+            if width < 80.0 || height < 80.0 { return; }
+
+            // Surface matching the card, then a rounded dark chart panel.
+            let _ = cr.set_source_rgb(0.102, 0.118, 0.153);
             let _ = cr.paint();
+            let radius = 10.0_f64;
+            let (w, h) = (width, height);
+            cr.new_sub_path();
+            cr.arc(w - radius, radius, radius, -std::f64::consts::FRAC_PI_2, 0.0);
+            cr.arc(w - radius, h - radius, radius, 0.0, std::f64::consts::FRAC_PI_2);
+            cr.arc(radius, h - radius, radius, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+            cr.arc(radius, radius, radius, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+            cr.close_path();
+            let _ = cr.set_source_rgb(0.055, 0.067, 0.086);
+            let _ = cr.fill_preserve();
+            let _ = cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+
             let mut prof = rawaccel_core::config::Profile::default();
             prof.raw_passthrough = raw_passthrough_c.is_active();
             let m = mode_combo_c.active_id().map(|s| s.to_string()).unwrap_or_else(|| "noaccel".into());
@@ -988,50 +1332,131 @@ fn build_ui(app: &Application) {
             }
             prof.sanitize();
             let mut modif = rawaccel_core::accel::Modifier::new(&prof);
-            // axes
-            let _ = cr.set_source_rgb(0.7,0.7,0.7);
-            cr.set_line_width(1.0);
-            cr.move_to(40.0, 10.0); cr.line_to(40.0, height-30.0); cr.line_to(width-10.0, height-30.0); let _ = cr.stroke();
-            let max_in = 100.0;
-            let mut max_gain = 1.0f64;
-            let mut pts: Vec<(f64,f64)> = Vec::new();
+
+            let max_in = 100.0_f64;
+            let mut max_gain = 1.0_f64;
+            let mut pts: Vec<(f64, f64)> = Vec::new();
             for i in 1..=200 {
                 let x = (i as f64) * max_in / 200.0;
-                let o = if prof.raw_passthrough { rawaccel_core::math::Vec2d::new(x,0.0) } else { modif.modify(rawaccel_core::math::Vec2d::new(x, 0.0), 8.0) };
+                let o = if prof.raw_passthrough {
+                    rawaccel_core::math::Vec2d::new(x, 0.0)
+                } else {
+                    modif.modify(rawaccel_core::math::Vec2d::new(x, 0.0), 8.0)
+                };
                 let gainv = if x.abs() > 0.0001 { (o.x / x).abs() } else { 1.0 };
                 if gainv.is_finite() && gainv > max_gain { max_gain = gainv; }
                 pts.push((x, if gainv.is_finite() { gainv } else { 1.0 }));
             }
-            if max_gain < 2.0 { max_gain = 2.0; }
-            max_gain *= 1.1;
-            let plot_w = (width - 60.0).max(10.0);
-            let plot_h = (height - 50.0).max(10.0);
-            let _ = cr.set_source_rgb(0.1,0.4,0.8);
-            cr.set_line_width(2.0);
-            for (idx,(x,g)) in pts.iter().enumerate() {
-                let px = 40.0 + (x / max_in) * plot_w;
-                let py = (height-30.0) - ((g / max_gain) * plot_h);
-                if idx==0 { cr.move_to(px,py);} else { cr.line_to(px,py); }
+            let mut data_max_gain = max_gain;
+            if data_max_gain < 1.0 { data_max_gain = 1.0; }
+            let y_max = ((data_max_gain * 1.15 * 2.0).ceil() / 2.0).max(1.5);
+
+            let left = 54.0_f64;
+            let right = (w - 16.0).max(left + 10.0);
+            let top = 38.0_f64;
+            let bottom = (h - 38.0).max(top + 10.0);
+            let plot_w = right - left;
+            let plot_h = bottom - top;
+            let gain_to_y = |g: f64| bottom - (g / y_max).clamp(0.0, 1.0) * plot_h;
+
+            cr.select_font_face("Sans", gtk4::cairo::FontSlant::Normal, gtk4::cairo::FontWeight::Normal);
+            cr.set_font_size(10.5);
+
+            // Horizontal grid + gain labels
+            let y_steps = 4;
+            for k in 0..=y_steps {
+                let frac = k as f64 / y_steps as f64;
+                let gy = bottom - frac * plot_h;
+                let _ = cr.set_source_rgba(1.0, 1.0, 1.0, if k == 0 { 0.18 } else { 0.065 });
+                cr.set_line_width(1.0);
+                cr.move_to(left, gy);
+                cr.line_to(right, gy);
+                let _ = cr.stroke();
+                let label = format!("{:.1}x", frac * y_max);
+                if let Ok(ext) = cr.text_extents(&label) {
+                    let _ = cr.set_source_rgba(0.58, 0.64, 0.73, 0.9);
+                    cr.move_to(left - 8.0 - ext.width(), gy + ext.height() / 2.0);
+                    let _ = cr.show_text(&label);
+                }
+            }
+
+            // Vertical grid + speed labels
+            for k in 0..=4 {
+                let frac = k as f64 / 4.0;
+                let gx = left + frac * plot_w;
+                let _ = cr.set_source_rgba(1.0, 1.0, 1.0, 0.045);
+                cr.set_line_width(1.0);
+                cr.move_to(gx, top);
+                cr.line_to(gx, bottom);
+                let _ = cr.stroke();
+                let label = format!("{:.0}", frac * max_in);
+                if let Ok(ext) = cr.text_extents(&label) {
+                    let _ = cr.set_source_rgba(0.58, 0.64, 0.73, 0.85);
+                    cr.move_to(gx - ext.width() / 2.0, bottom + 18.0);
+                    let _ = cr.show_text(&label);
+                }
+            }
+
+            // 1.0x reference line
+            let _ = cr.save();
+            let _ = cr.set_dash(&[4.0, 4.0], 0.0);
+            let _ = cr.set_source_rgba(0.65, 0.72, 0.85, 0.35);
+            cr.set_line_width(1.0);
+            cr.move_to(left, gain_to_y(1.0));
+            cr.line_to(right, gain_to_y(1.0));
+            let _ = cr.stroke();
+            let _ = cr.set_dash(&[], 0.0);
+            let _ = cr.restore();
+
+            // Soft fill under the curve
+            if !pts.is_empty() {
+                cr.move_to(left, bottom);
+                for (x, g) in &pts {
+                    let px = left + (x / max_in) * plot_w;
+                    cr.line_to(px, gain_to_y(*g));
+                }
+                cr.line_to(right, bottom);
+                cr.close_path();
+                let _ = cr.set_source_rgba(0.30, 0.62, 1.0, 0.13);
+                let _ = cr.fill();
+            }
+
+            // Curve
+            let _ = cr.set_source_rgb(0.36, 0.68, 1.0);
+            cr.set_line_width(2.5);
+            cr.set_line_join(gtk4::cairo::LineJoin::Round);
+            cr.set_line_cap(gtk4::cairo::LineCap::Round);
+            for (idx, (x, g)) in pts.iter().enumerate() {
+                let px = left + (x / max_in) * plot_w;
+                let py = gain_to_y(*g);
+                if idx == 0 { cr.move_to(px, py); } else { cr.line_to(px, py); }
             }
             let _ = cr.stroke();
-            let _ = cr.set_source_rgb(0.2,0.2,0.2);
-            cr.select_font_face("Sans", gtk4::cairo::FontSlant::Normal, gtk4::cairo::FontWeight::Normal);
+
+            // Header + axis captions
+            cr.select_font_face("Sans", gtk4::cairo::FontSlant::Normal, gtk4::cairo::FontWeight::Bold);
             cr.set_font_size(12.0);
-            cr.move_to(10.0, 20.0); let _ = cr.show_text(&format!("max gain ~{:.2}x  mode={}", max_gain/1.1, m));
+            let _ = cr.set_source_rgba(0.88, 0.92, 0.98, 0.95);
+            cr.move_to(left, 23.0);
+            let _ = cr.show_text(&format!("Maks. kazanç: {:.2}x  ·  mod: {}", data_max_gain, m));
+
+            cr.select_font_face("Sans", gtk4::cairo::FontSlant::Normal, gtk4::cairo::FontWeight::Normal);
+            cr.set_font_size(10.0);
+            let _ = cr.set_source_rgba(0.58, 0.64, 0.73, 0.8);
+            let xlabel = "Hız (IPS)";
+            if let Ok(ext) = cr.text_extents(xlabel) {
+                cr.move_to(right - ext.width(), h - 10.0);
+                let _ = cr.show_text(xlabel);
+            }
         });
     }
 
     // redraw on changes
     {
-        let drawing_c = drawing.clone();
-        let cfg_c = cfg.clone();
-        let combo = profile_combo.clone();
-        let raw_passthrough = raw_passthrough.clone(); let mode_combo = mode_combo.clone(); let output_dpi = output_dpi.clone(); let rotation = rotation.clone(); let snap = snap.clone();
-        let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
-        let redraw = Rc::new({
-            let drawing_c = drawing_c.clone();
-            move || drawing_c.queue_draw()
-        });
+        let redraw = {
+            let drawing = drawing.clone();
+            Rc::new(move || drawing.queue_draw())
+        };
         // connect common controls
         for sp in [&output_dpi,&rotation,&snap,&accel,&exponent,&scale,&power_exp,&limit,&offset,&output_offset,&speed_min,&speed_max] {
             let r = redraw.clone();

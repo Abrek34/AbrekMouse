@@ -131,7 +131,9 @@ install -Dm644 "$PD/scripts/rawaccel-rust.service" /usr/lib/systemd/system/rawac
 install -Dm644 "$PD/scripts/99-rawaccel.rules" /usr/lib/udev/rules.d/99-rawaccel.rules
 install -Dm644 "$PD/scripts/rawaccel.desktop" /usr/share/applications/rawaccel-rust.desktop
 udevadm control --reload-rules || true
+udevadm trigger --subsystem-match=hidraw || true
 systemctl daemon-reload || true
+systemctl try-restart rawaccel-rust.service || true
 echo KURULUM_TAMAM'"#);
             log(buf.clone(), "$ pkexec install ...".to_string());
             let (ok, out) = run_cmd(&cmd);
@@ -143,7 +145,7 @@ echo KURULUM_TAMAM'"#);
         let buf = buf.clone(); let status = status.clone();
         btn_service.connect_clicked(move |_| {
             status.set_text("Servis etkinleştiriliyor...");
-            let cmd = "pkexec bash -lc 'systemctl daemon-reload && systemctl enable --now rawaccel-rust.service && systemctl status rawaccel-rust.service --no-pager -l | tail -30'";
+            let cmd = "pkexec bash -lc 'systemctl daemon-reload && systemctl enable rawaccel-rust.service && systemctl restart rawaccel-rust.service && systemctl status rawaccel-rust.service --no-pager -l | tail -30'";
             log(buf.clone(), format!("$ {cmd}"));
             let (ok, out) = run_cmd(cmd);
             log(buf.clone(), out);

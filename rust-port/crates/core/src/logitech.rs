@@ -43,22 +43,26 @@ pub fn is_logitech_receiver_product(product_id: u16) -> bool {
 
 pub fn logitech_receiver_max_paired_devices(product_id: u16) -> i32 {
     match product_id {
-        0xc52b | 0xc532 | 0xc539 => 6, // unifying
-        0xc548 => 6, // bolt
-        0xc547 | 0xc545 | 0xc541 => 1, // lightspeed / nano style
-        0xc542 => 1, // nano (no hidpp)
-        0xc517 | 0xc51a | 0xc51b => 1, // legacy
+        0xc52b | 0xc532 | 0xc548 => 6, // Unifying / Bolt
+        0xc517 => 4, // legacy 27 MHz
+        0xc534 | 0xc537 => 2, // dual-slot Nano
+        0xc518 | 0xc51a | 0xc51b | 0xc521 | 0xc525 | 0xc526 | 0xc52e | 0xc52f
+        | 0xc531 | 0xc535 | 0xc542 | 0xc539 | 0xc53a | 0xc53d | 0xc53f | 0xc541
+        | 0xc545 | 0xc547 | 0xc54d => 1, // Nano / Lightspeed
         _ => 0,
     }
 }
 
 fn kind_for_product(product_id: u16) -> LogitechReceiverKind {
     match product_id {
-        0xc52b | 0xc532 | 0xc539 => LogitechReceiverKind::Unifying,
+        0xc52b | 0xc532 => LogitechReceiverKind::Unifying,
         0xc548 => LogitechReceiverKind::Bolt,
-        0xc547 | 0xc545 | 0xc541 => LogitechReceiverKind::Lightspeed,
-        0xc542 => LogitechReceiverKind::Nano,
-        0xc517 | 0xc51a | 0xc51b => LogitechReceiverKind::Legacy27Mhz,
+        0xc539 | 0xc53a | 0xc53d | 0xc53f | 0xc541 | 0xc545 | 0xc547 | 0xc54d => {
+            LogitechReceiverKind::Lightspeed
+        }
+        0xc517 => LogitechReceiverKind::Legacy27Mhz,
+        0xc518 | 0xc51a | 0xc51b | 0xc521 | 0xc525 | 0xc526 | 0xc52e | 0xc52f
+        | 0xc531 | 0xc534 | 0xc535 | 0xc537 | 0xc542 => LogitechReceiverKind::Nano,
         _ => LogitechReceiverKind::Unknown,
     }
 }
@@ -203,6 +207,8 @@ pub enum HidppFeature {
     DeviceFwVersion = 0x0003,
     DeviceName = 0x0005,
     BatteryStatus = 0x1000,
+    BatteryVoltage = 0x1001,
+    CenturionBatterySoc = 0x0104,
     UnifiedBattery = 0x1004,
     AdjustableDpi = 0x2201,
     ExtendedAdjustableDpi = 0x2202,

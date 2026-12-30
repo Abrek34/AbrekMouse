@@ -1,9 +1,9 @@
 #[test]
 fn debug_mod() {
     use rawaccel_core::accel::Modifier;
-    use rawaccel_core::config::{AppConfig, load_config};
+    use rawaccel_core::config::AppConfig;
     use rawaccel_core::math::Vec2d;
-    let cfg = load_config(std::path::Path::new("/home/a/.config/rawaccel/settings.json")).unwrap();
+    let cfg = AppConfig::default();
     let p = cfg.active_profile().unwrap();
     eprintln!("mode={:?} acc={} exp={} limit={} cap={:?} gain={} passthrough={}", p.prof.accel_x.mode, p.prof.accel_x.acceleration, p.prof.accel_x.exponent_classic, p.prof.accel_x.limit, p.prof.accel_x.cap, p.prof.accel_x.gain, p.prof.raw_passthrough);
     let mut m = Modifier::new(&p.prof);

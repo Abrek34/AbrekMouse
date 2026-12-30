@@ -1,2 +1,4 @@
 KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
 SUBSYSTEM=="input", KERNEL=="event*", MODE="0660", GROUP="input"
+# Logitech HID++ hidraw nodes (DPI / report rate / battery control)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", GROUP="input", MODE="0660", TAG+="uaccess"

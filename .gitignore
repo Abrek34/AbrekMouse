@@ -35,3 +35,7 @@ __pycache__/
 # AJ5 ölçüm gölge kopyası: include/ + daemon/ kopyası, depoya girmez
 olcum/aj5/shadow/
 logs/
+
+# Rust port derleme çıktıları
+rust-port/target/
+rust-port/crates/gui/target/
