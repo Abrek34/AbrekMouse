@@ -149,6 +149,9 @@ fn build_ui(app: &Application) {
     profile_row.append(&Label::new(Some("Profil:")));
     let profile_combo = ComboBoxText::new();
     profile_row.append(&profile_combo);
+    let profile_name_entry = gtk4::Entry::builder().placeholder_text("yeni ad").width_chars(10).build();
+    profile_row.append(&profile_name_entry);
+    let btn_rename_profile = Button::with_label("Adlandır");
     let btn_reload = Button::with_label("Yükle");
     let btn_save = Button::with_label("Kaydet");
     let btn_apply = Button::with_label("Ayarları Uygula");
@@ -157,7 +160,7 @@ fn build_ui(app: &Application) {
     let btn_new_preset = Button::with_label("Preset Ekle (natural)");
     let btn_copy_profile = Button::with_label("Kopyala");
     let btn_delete_profile = Button::with_label("Sil");
-    profile_row.append(&btn_apply); profile_row.append(&btn_save); profile_row.append(&btn_reload); profile_row.append(&btn_new_preset); profile_row.append(&btn_copy_profile); profile_row.append(&btn_delete_profile); profile_row.append(&btn_start_daemon);
+    profile_row.append(&btn_apply); profile_row.append(&btn_save); profile_row.append(&btn_reload); profile_row.append(&btn_new_preset); profile_row.append(&btn_copy_profile); profile_row.append(&btn_rename_profile); profile_row.append(&btn_delete_profile); profile_row.append(&btn_start_daemon);
     root.append(&profile_row);
 
     let status = Label::new(Some("Hazır"));
@@ -786,6 +789,24 @@ fn build_ui(app: &Application) {
                 c.active_profile = c.profiles.first().map(|p| p.name.clone()).unwrap_or_else(|| "default".into());
                 refresh_combo(&combo, &c);
                 status_c.set_text("Profil silindi.");
+            }
+        });
+    }
+    {
+        let cfg_c = cfg.clone(); let combo = profile_combo.clone(); let status_c = status.clone();
+        let name_entry = profile_name_entry.clone();
+        btn_rename_profile.connect_clicked(move |_| {
+            let new_name = name_entry.text().to_string().trim().to_string();
+            if new_name.is_empty() { status_c.set_text("❌ Yeni profil adı boş."); return; }
+            let mut c = cfg_c.borrow_mut();
+            let old = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
+            if c.profiles.iter().any(|p| p.name == new_name && p.name != old) { status_c.set_text("❌ Bu isim zaten var."); return; }
+            if let Some(p) = c.profiles.iter_mut().find(|p| p.name == old) {
+                p.name = new_name.clone();
+                p.prof.name = new_name.clone();
+                if c.active_profile == old { c.active_profile = new_name.clone(); }
+                refresh_combo(&combo, &c);
+                status_c.set_text("Profil adı değiştirildi.");
             }
         });
     }
