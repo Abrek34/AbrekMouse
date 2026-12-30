@@ -174,8 +174,14 @@ fn build_ui(app: &Application) {
         grid.attach(widget, 1, row, 1, 1);
         grid.attach(&help_btn(win, label, help), 2, row, 1, 1);
     }
+    fn disable_scroll_spin(s: &SpinButton) {
+        let c = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+        c.connect_scroll(|_, _, _| gtk4::glib::Propagation::Stop);
+        s.add_controller(c);
+    }
     fn add_spin(grid: &Grid, row: i32, label: &str, min: f64, max: f64, step: f64, value: f64, digits: u32, help: &str, win: &ApplicationWindow) -> SpinButton {
         let s = SpinButton::with_range(min, max, step); s.set_digits(digits); s.set_value(value);
+        disable_scroll_spin(&s);
         add_row(grid, row, label, &s, help, win);
         s
     }
@@ -410,12 +416,14 @@ fn build_ui(app: &Application) {
     hidpp_set_row.append(&Label::new(Some("DPI:")));
     let dpi_spin = SpinButton::with_range(100.0, 32000.0, 50.0);
     dpi_spin.set_value(800.0);
+    disable_scroll_spin(&dpi_spin);
     hidpp_set_row.append(&dpi_spin);
     let btn_set_dpi = Button::with_label("DPI Uygula");
     hidpp_set_row.append(&btn_set_dpi);
     hidpp_set_row.append(&Label::new(Some("Rate ms:")));
     let rate_spin = SpinButton::with_range(1.0, 8.0, 1.0);
     rate_spin.set_value(1.0);
+    disable_scroll_spin(&rate_spin);
     hidpp_set_row.append(&rate_spin);
     let btn_set_rate = Button::with_label("Rate Uygula");
     hidpp_set_row.append(&btn_set_rate);
