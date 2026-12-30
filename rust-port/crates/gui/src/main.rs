@@ -155,13 +155,16 @@ fn build_ui(app: &Application) {
     btn_apply.add_css_class("suggested-action");
     let btn_start_daemon = Button::with_label("Daemon Başlat (pkexec)");
     let btn_new_preset = Button::with_label("Preset Ekle (natural)");
-    profile_row.append(&btn_reload); profile_row.append(&btn_save); profile_row.append(&btn_apply); profile_row.append(&btn_start_daemon); profile_row.append(&btn_new_preset);
+    profile_row.append(&btn_apply); profile_row.append(&btn_save); profile_row.append(&btn_reload); profile_row.append(&btn_new_preset); profile_row.append(&btn_start_daemon);
     root.append(&profile_row);
 
     let status = Label::new(Some("Hazır"));
     status.set_xalign(0.0);
     status.add_css_class("status");
     root.append(&status);
+
+    let btn_refresh_status = Button::with_label("Durum Yenile");
+    let btn_install_service = Button::with_label("Servisi Kur/Etkinleştir (pkexec)");
 
 
 
@@ -309,24 +312,35 @@ fn build_ui(app: &Application) {
     main_frame.set_child(Some(&main_frame_box));
     root.append(&main_frame);
 
+    let status_frame = gtk4::Frame::new(Some("Durum"));
+    let status_box = GtkBox::new(Orientation::Vertical, 6);
+    status_box.set_margin_top(8); status_box.set_margin_bottom(8); status_box.set_margin_start(8); status_box.set_margin_end(8);
+
     let status_daemon = Label::new(Some("Daemon: bilinmiyor"));
     status_daemon.set_xalign(0.0);
-    right.append(&status_daemon);
+    status_box.append(&status_daemon);
 
     let status_service = Label::new(Some("Servis: bilinmiyor"));
     status_service.set_xalign(0.0);
-    right.append(&status_service);
+    status_box.append(&status_service);
 
     let status_config = Label::new(Some("Config: bilinmiyor"));
     status_config.set_xalign(0.0);
     status_config.set_wrap(true);
-    right.append(&status_config);
+    status_box.append(&status_config);
 
     let status_devices = Label::new(Some("Cihazlar: bilinmiyor"));
     status_devices.set_xalign(0.0);
     status_devices.set_wrap(true);
     status_devices.set_selectable(true);
-    right.append(&status_devices);
+    status_box.append(&status_devices);
+
+    let row_status = GtkBox::new(Orientation::Horizontal, 8);
+    row_status.append(&btn_refresh_status);
+    row_status.append(&btn_install_service);
+    status_box.append(&row_status);
+    status_frame.set_child(Some(&status_box));
+    right.append(&status_frame);
 
     // daemon status polling (manual button for simplicity)
     {
@@ -334,12 +348,8 @@ fn build_ui(app: &Application) {
         let status_service_c = status_service.clone();
         let status_config_c = status_config.clone();
         let status_devices_c = status_devices.clone();
-        let btn = Button::with_label("Durum Yenile");
-        let btn_install = Button::with_label("Servisi Kur/Etkinleştir (pkexec)");
-        let row_status = GtkBox::new(Orientation::Horizontal, 8);
-        row_status.append(&btn);
-        row_status.append(&btn_install);
-        root.append(&row_status);
+        let btn = btn_refresh_status.clone();
+        let btn_install = btn_install_service.clone();
 
         let refresh_status = std::rc::Rc::new(move || {
             match daemon_cmd("active") {
@@ -402,7 +412,7 @@ fn build_ui(app: &Application) {
     dev_row.append(&help_btn(&window, "Cihaz eşleşme", "Bu profilin hangi mouse için kullanılacağını belirler. Mouse adı/id içinde bu yazı geçerse bu profil seçilir. Boş bırakırsan aktif profil kullanılır.\nÇocuk anlatımı: Bu ayar hangi mouse'a ait?"));
     root.append(&dev_row);
 
-    let hidpp_frame = gtk4::Frame::new(Some("HID++ / Cihaz Araçları"));
+    let hidpp_frame = gtk4::Frame::new(Some("HID++ / Cihaz Araçları (Gelişmiş)"));
     let hidpp_box = GtkBox::new(Orientation::Vertical, 8);
     hidpp_box.set_margin_top(8); hidpp_box.set_margin_bottom(8); hidpp_box.set_margin_start(8); hidpp_box.set_margin_end(8);
 
