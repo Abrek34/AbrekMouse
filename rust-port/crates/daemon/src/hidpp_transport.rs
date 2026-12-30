@@ -95,7 +95,18 @@ impl HidppTransport {
         let id = feature as u16;
         let params = [(id >> 8) as u8, (id & 0xFF) as u8];
         let reply = self.request_short(device_index, 0x00, 0x00 /* GetFeature */, &params, timeout)?;
-        Ok(reply.and_then(|r| parse_feature_index_reply(&r)).filter(|&idx| idx != 0))
+        let idx = reply.and_then(|r| parse_feature_index_reply(&r));
+        Ok(match idx {
+            Some(0) if !matches!(feature, HidppFeature::Root) => None,
+            other => other,
+        })
+    }
+
+    pub fn ping_device(&mut self, device_index: u8, timeout: Duration) -> std::io::Result<bool> {
+        // IRoot.GetProtocolVersion (feature 0x0000, function 1) is a common probe.
+        let params = [0x00, 0x00, 0x00]; // ping payload
+        let reply = self.request_short(device_index, 0x00, 0x01, &params, timeout)?;
+        Ok(reply.is_some())
     }
 }
 
