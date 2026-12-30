@@ -249,6 +249,26 @@ fn build_ui(app: &Application) {
     adv_box.append(&adv_grid);
     root.append(&adv_box);
 
+    let y_box = GtkBox::new(Orientation::Vertical, 6);
+    let y_grid = Grid::builder().row_spacing(6).column_spacing(8).build();
+    let y_accel = add_spin(&y_grid, 0, "Y Accel (classic)", 0.0, 20.0, 0.001, 0.005, 4,
+        "Y ekseni için classic ivme değeri (X ile aynı kapalıyken kullanılır).", &window);
+    let y_exponent = add_spin(&y_grid, 1, "Y Exponent (classic)", 0.01, 10.0, 0.01, 2.0, 3,
+        "Y ekseni classic exponent.", &window);
+    let y_scale = add_spin(&y_grid, 2, "Y Scale (power)", 0.01, 100.0, 0.01, 1.0, 3,
+        "Y ekseni power scale.", &window);
+    let y_power_exp = add_spin(&y_grid, 3, "Y Exponent (power)", 0.0001, 5.0, 0.001, 0.05, 4,
+        "Y ekseni power exponent.", &window);
+    let y_limit = add_spin(&y_grid, 4, "Y Limit", 0.0, 100.0, 0.05, 1.5, 3,
+        "Y ekseni limit/tavan.", &window);
+    let y_offset = add_spin(&y_grid, 5, "Y Input Offset", 0.0, 500.0, 0.1, 0.0, 2,
+        "Y ekseni input offset.", &window);
+    let y_output_offset = add_spin(&y_grid, 6, "Y Output Offset", 0.0, 100.0, 0.1, 0.0, 2,
+        "Y ekseni output offset.", &window);
+    y_box.append(&Label::new(Some("Y ekseni ayarları (X ile aynı kapalıyken)")));
+    y_box.append(&y_grid);
+    root.append(&y_box);
+
     let gain = CheckButton::with_label("Açık (önerilen)");
     add_row(&grid, row, "Gain Mode", &gain,
         "Gain açıkken ivme daha yumuşak/modern şekilde hesaplanır (RawAccel gain modu). Kapalıysa legacy davranış.\nÇocuk anlatımı: Daha düzgün çalışan hesaplama açık olsun mu?", &window); row+=1;
@@ -256,7 +276,7 @@ fn build_ui(app: &Application) {
     let y_same = CheckButton::with_label("Açık (X ile aynı)");
     y_same.set_active(true);
     add_row(&grid, row, "Y ekseni X ile aynı", &y_same,
-        "Açıkken Y ekseni X ile aynı ayarları kullanır. Kapalıysa mevcut config içindeki Y ayarları korunur (GUI’de ayrı Y düzenleyici sonraki adım).\nÇocuk anlatımı: Yukarı-aşağı hareket de sağ-sol ile aynı olsun mu?", &window); row+=1;
+        "Açıkken Y ekseni X ile aynı ayarları kullanır. Kapalıysa aşağıdaki Y alanları kullanılır.\nÇocuk anlatımı: Yukarı-aşağı hareket sağ-sol ile aynı olsun mu?", &window); row+=1;
 
     let speed_min = add_spin(&grid, row, "Speed Min", 0.0, 100000.0, 1.0, 0.0, 2,
         "Çıkış hızı bunun altına düşerse yükseltilir.\nÇocuk anlatımı: Çok yavaş çıkmasın.", &window); row+=1;
@@ -482,9 +502,29 @@ fn build_ui(app: &Application) {
             motivity.set_value(p.prof.accel_x.motivity);
             smooth.set_value(p.prof.accel_x.smooth);
             sync_speed.set_value(p.prof.accel_x.sync_speed);
+            y_accel.set_value(p.prof.accel_y.acceleration);
+            y_exponent.set_value(p.prof.accel_y.exponent_classic);
+            y_scale.set_value(p.prof.accel_y.scale);
+            y_power_exp.set_value(p.prof.accel_y.exponent_power);
+            y_limit.set_value(p.prof.accel_y.limit.max(p.prof.accel_y.cap.y));
+            y_offset.set_value(p.prof.accel_y.input_offset);
+            y_output_offset.set_value(p.prof.accel_y.output_offset);
+            let same = (p.prof.accel_x.acceleration - p.prof.accel_y.acceleration).abs() < 1e-9
+                && (p.prof.accel_x.exponent_classic - p.prof.accel_y.exponent_classic).abs() < 1e-9
+                && (p.prof.accel_x.scale - p.prof.accel_y.scale).abs() < 1e-9
+                && (p.prof.accel_x.exponent_power - p.prof.accel_y.exponent_power).abs() < 1e-9
+                && (p.prof.accel_x.limit - p.prof.accel_y.limit).abs() < 1e-9;
+            y_same.set_active(same);
+            y_box.set_visible(!same);
         }
     }
     update_mode_visibility();
+    {
+        let y_box_c = y_box.clone();
+        let y_same_c = y_same.clone();
+        y_same.connect_toggled(move |c| { y_box_c.set_visible(!c.is_active()); });
+        y_box.set_visible(!y_same_c.is_active());
+    }
 
     {
         let cfg_c = cfg.clone();
@@ -492,6 +532,7 @@ fn build_ui(app: &Application) {
         let raw_passthrough = raw_passthrough.clone(); let mode_combo = mode_combo.clone(); let output_dpi = output_dpi.clone(); let rotation = rotation.clone(); let snap = snap.clone();
         let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
         let decay_rate_c = decay_rate.clone(); let gamma_c = gamma.clone(); let motivity_c = motivity.clone(); let smooth_c = smooth.clone(); let sync_speed_c = sync_speed.clone();
+        let y_accel_c = y_accel.clone(); let y_exponent_c = y_exponent.clone(); let y_scale_c = y_scale.clone(); let y_power_exp_c = y_power_exp.clone(); let y_limit_c = y_limit.clone(); let y_offset_c = y_offset.clone(); let y_output_offset_c = y_output_offset.clone(); let y_same_c2 = y_same.clone(); let y_box_c2 = y_box.clone();
         let classic_box2 = classic_box.clone(); let power_box2 = power_box.clone(); let adv_box2 = adv_box.clone(); let mode_combo2 = mode_combo.clone();
         let device_match_entry_combo = device_match_entry.clone();
         profile_combo.connect_changed(move |_| {
@@ -504,6 +545,20 @@ fn build_ui(app: &Application) {
                 motivity_c.set_value(p.prof.accel_x.motivity);
                 smooth_c.set_value(p.prof.accel_x.smooth);
                 sync_speed_c.set_value(p.prof.accel_x.sync_speed);
+                y_accel_c.set_value(p.prof.accel_y.acceleration);
+                y_exponent_c.set_value(p.prof.accel_y.exponent_classic);
+                y_scale_c.set_value(p.prof.accel_y.scale);
+                y_power_exp_c.set_value(p.prof.accel_y.exponent_power);
+                y_limit_c.set_value(p.prof.accel_y.limit.max(p.prof.accel_y.cap.y));
+                y_offset_c.set_value(p.prof.accel_y.input_offset);
+                y_output_offset_c.set_value(p.prof.accel_y.output_offset);
+                let same = (p.prof.accel_x.acceleration - p.prof.accel_y.acceleration).abs() < 1e-9
+                    && (p.prof.accel_x.exponent_classic - p.prof.accel_y.exponent_classic).abs() < 1e-9
+                    && (p.prof.accel_x.scale - p.prof.accel_y.scale).abs() < 1e-9
+                    && (p.prof.accel_x.exponent_power - p.prof.accel_y.exponent_power).abs() < 1e-9
+                    && (p.prof.accel_x.limit - p.prof.accel_y.limit).abs() < 1e-9;
+                y_same_c2.set_active(same);
+                y_box_c2.set_visible(!same);
             }
             let m = mode_combo2.active_id().map(|s| s.to_string()).unwrap_or_else(|| "noaccel".into());
             classic_box2.set_visible(m == "classic");
@@ -541,7 +596,7 @@ fn build_ui(app: &Application) {
         });
     }
 
-    let apply_ui_to_cfg = |c: &mut AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry, decay_rate: &SpinButton, gamma: &SpinButton, motivity: &SpinButton, smooth: &SpinButton, sync_speed: &SpinButton, y_same: &CheckButton| {
+    let apply_ui_to_cfg = |c: &mut AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry, decay_rate: &SpinButton, gamma: &SpinButton, motivity: &SpinButton, smooth: &SpinButton, sync_speed: &SpinButton, y_same: &CheckButton, y_accel: &SpinButton, y_exponent: &SpinButton, y_scale: &SpinButton, y_power_exp: &SpinButton, y_limit: &SpinButton, y_offset: &SpinButton, y_output_offset: &SpinButton| {
         let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
         c.active_profile = name.clone();
         if let Some(p) = c.profiles.iter_mut().find(|p| p.name == name) {
@@ -574,8 +629,22 @@ fn build_ui(app: &Application) {
             if y_same.is_active() {
                 p.prof.accel_y = p.prof.accel_x.clone();
             } else {
-                // Keep existing Y settings (future: dedicated Y editor)
-                p.prof.accel_y.mode = mode;
+                let a = &mut p.prof.accel_y;
+                a.acceleration = y_accel.value();
+                a.exponent_classic = y_exponent.value();
+                a.scale = y_scale.value();
+                a.exponent_power = y_power_exp.value();
+                a.limit = y_limit.value();
+                a.cap.y = y_limit.value();
+                a.input_offset = y_offset.value();
+                a.output_offset = y_output_offset.value();
+                a.gain = gain.is_active();
+                a.decay_rate = decay_rate.value();
+                a.gamma = gamma.value();
+                a.motivity = motivity.value();
+                a.smooth = smooth.value();
+                a.sync_speed = sync_speed.value();
+                a.mode = mode;
             }
             p.prof.speed_min = speed_min.value();
             p.prof.speed_max = speed_max.value();
@@ -590,9 +659,10 @@ fn build_ui(app: &Application) {
         let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
         let device_match_entry_save = device_match_entry.clone();
         let decay_rate_s = decay_rate.clone(); let gamma_s = gamma.clone(); let motivity_s = motivity.clone(); let smooth_s = smooth.clone(); let sync_speed_s = sync_speed.clone(); let y_same_s = y_same.clone();
+        let y_accel_s = y_accel.clone(); let y_exponent_s = y_exponent.clone(); let y_scale_s = y_scale.clone(); let y_power_exp_s = y_power_exp.clone(); let y_limit_s = y_limit.clone(); let y_offset_s = y_offset.clone(); let y_output_offset_s = y_output_offset.clone();
         btn_save.connect_clicked(move |_| {
             let mut c = cfg_c.borrow_mut();
-            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_save, &decay_rate_s, &gamma_s, &motivity_s, &smooth_s, &sync_speed_s, &y_same_s);
+            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_save, &decay_rate_s, &gamma_s, &motivity_s, &smooth_s, &sync_speed_s, &y_same_s, &y_accel_s, &y_exponent_s, &y_scale_s, &y_power_exp_s, &y_limit_s, &y_offset_s, &y_output_offset_s);
             let save_res = save_config_maybe_pkexec(&c, &path_c);
             drop(c);
             match save_res { Ok(_) => status_c.set_text("✅ Kaydedildi."), Err(e) => status_c.set_text(&format!("❌ Kaydetme hatası: {e}")) }
@@ -605,9 +675,10 @@ fn build_ui(app: &Application) {
         let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
         let device_match_entry_apply = device_match_entry.clone();
         let decay_rate_a = decay_rate.clone(); let gamma_a = gamma.clone(); let motivity_a = motivity.clone(); let smooth_a = smooth.clone(); let sync_speed_a = sync_speed.clone(); let y_same_a = y_same.clone();
+        let y_accel_a = y_accel.clone(); let y_exponent_a = y_exponent.clone(); let y_scale_a = y_scale.clone(); let y_power_exp_a = y_power_exp.clone(); let y_limit_a = y_limit.clone(); let y_offset_a = y_offset.clone(); let y_output_offset_a = y_output_offset.clone();
         btn_apply.connect_clicked(move |_| {
             let mut c = cfg_c.borrow_mut();
-            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_apply, &decay_rate_a, &gamma_a, &motivity_a, &smooth_a, &sync_speed_a, &y_same_a);
+            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_apply, &decay_rate_a, &gamma_a, &motivity_a, &smooth_a, &sync_speed_a, &y_same_a, &y_accel_a, &y_exponent_a, &y_scale_a, &y_power_exp_a, &y_limit_a, &y_offset_a, &y_output_offset_a);
             let save_res = save_config_maybe_pkexec(&c, &path_c);
             drop(c);
             match save_res {
