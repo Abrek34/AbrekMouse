@@ -106,7 +106,9 @@ pub struct SpeedProcessor {
     pub should_smooth_scale: bool,
     pub should_smooth_output: bool,
     pub input_smoother: LinearEmaSmoother,
+    pub input_smoother_y: LinearEmaSmoother,
     pub scale_smoother: SimpleEmaSmoother,
+    pub scale_smoother_y: SimpleEmaSmoother,
     pub output_smoother: LinearEmaSmoother,
 }
 impl Default for SpeedProcessor {
@@ -118,7 +120,9 @@ impl Default for SpeedProcessor {
             should_smooth_scale: false,
             should_smooth_output: false,
             input_smoother: LinearEmaSmoother::default(),
+            input_smoother_y: LinearEmaSmoother::default(),
             scale_smoother: SimpleEmaSmoother::default(),
+            scale_smoother_y: SimpleEmaSmoother::default(),
             output_smoother: LinearEmaSmoother::default(),
         };
         sp.init(&SpeedArgs::default());
@@ -144,11 +148,21 @@ impl SpeedProcessor {
         self.should_smooth_input = args.input_speed_smooth_halflife > 0.0;
         self.should_smooth_scale = args.scale_smooth_halflife > 0.0;
         self.should_smooth_output = args.output_speed_smooth_halflife > 0.0;
-        if self.should_smooth_input { self.input_smoother.init_coeff(args.input_speed_smooth_halflife, Self::INPUT_TREND_HALFLIFE); }
-        if self.should_smooth_scale { self.scale_smoother.init_coeff(args.scale_smooth_halflife); }
+        if self.should_smooth_input {
+            self.input_smoother.init_coeff(args.input_speed_smooth_halflife, Self::INPUT_TREND_HALFLIFE);
+            self.input_smoother_y.init_coeff(args.input_speed_smooth_halflife, Self::INPUT_TREND_HALFLIFE);
+        }
+        if self.should_smooth_scale {
+            self.scale_smoother.init_coeff(args.scale_smooth_halflife);
+            self.scale_smoother_y.init_coeff(args.scale_smooth_halflife);
+        }
         if self.should_smooth_output { self.output_smoother.init_coeff(args.output_speed_smooth_halflife, Self::OUTPUT_TREND_HALFLIFE); }
     }
-    pub fn reset_smoothers(&mut self) { self.input_smoother.reset(); self.scale_smoother.reset(); self.output_smoother.reset(); }
+    pub fn reset_smoothers(&mut self) {
+        self.input_smoother.reset(); self.input_smoother_y.reset();
+        self.scale_smoother.reset(); self.scale_smoother_y.reset();
+        self.output_smoother.reset();
+    }
     pub fn init(&mut self, args: &SpeedArgs) { self.init_coeff(args); self.reset_smoothers(); }
     pub fn calc_speed_whole(&mut self, input: Vec2d, time: f64) -> f64 {
         let mut speed = match self.dist_mode {
@@ -747,16 +761,15 @@ impl Modifier {
             let mut sx = in_vec.x.abs();
             let mut sy = in_vec.y.abs();
             if time > 0.0 { sx /= time; sy /= time; }
-            // NOTE: separate smoothers per axis are not implemented yet; avoid corrupting Y.
             if self.speed_processor.should_smooth_input {
                 sx = self.speed_processor.input_smoother.smooth(sx, time);
-                sy = self.speed_processor.input_smoother.smooth(sy, time);
+                sy = self.speed_processor.input_smoother_y.smooth(sy, time);
             }
             let mut gx = self.accel_x.apply(sx, &self.args.accel_x);
             let mut gy = self.accel_y.apply(sy, &self.args.accel_y);
             if self.speed_processor.should_smooth_scale {
                 gx = self.speed_processor.scale_smoother.smooth(gx, time);
-                gy = self.speed_processor.scale_smoother.smooth(gy, time);
+                gy = self.speed_processor.scale_smoother_y.smooth(gy, time);
             }
             out_x = in_vec.x * gx;
             out_y = in_vec.y * gy;
