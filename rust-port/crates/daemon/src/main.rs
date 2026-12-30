@@ -223,7 +223,7 @@ fn scan_mouse_devices_filtered(skip_paths: &std::collections::HashSet<String>) -
             if lname.contains("mouse") { score += 50; }
             if lname.contains("keyboard") { score -= 50; }
             if lname.contains("touchpad") { score -= 20; }
-            let label = format!("{} ({})", path.display(), name);
+            let label = format!("{} ({}) [{}]", path.display(), name, key);
             cands.push(Cand { label, key, name, score, dev });
         }
     }
@@ -271,8 +271,10 @@ fn run_linux(shared: Arc<Mutex<Shared>>) -> Result<()> {
     }
 
     let mut devices = scan_mouse_devices();
-    if devices.is_empty() {
-        anyhow::bail!("no mouse devices found (need /dev/input access)");
+    while devices.is_empty() {
+        eprintln!("no mouse devices found, waiting for device...");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        devices = scan_mouse_devices();
     }
     {
         let mut s = shared.lock().unwrap();
@@ -334,6 +336,10 @@ fn run_linux(shared: Arc<Mutex<Shared>>) -> Result<()> {
         }
     }
     rebuild_epoll(epfd, &mut devices);
+    {
+        let mut s = shared.lock().unwrap();
+        s.grabbed_devices = devices.iter().map(|(n,_)| n.clone()).collect();
+    }
 
     loop {
         let mut events_buf: [libc::epoll_event; 32] = unsafe { std::mem::zeroed() };

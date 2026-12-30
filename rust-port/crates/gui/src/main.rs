@@ -97,16 +97,36 @@ fn parse_mode_str(v: &str) -> Result<rawaccel_core::config::AccelMode, ()> {
 }
 
 fn build_ui(app: &Application) {
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_data(
+        ".title { font-size: 20px; font-weight: 700; }         .subtitle { opacity: 0.85; margin-bottom: 4px; }         .section-title { font-weight: 700; margin-top: 8px; margin-bottom: 2px; }         .status { padding: 6px 8px; border-radius: 8px; }",
+    );
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(&display, &provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+
     let window = ApplicationWindow::builder()
         .application(app)
         .title("RawAccel - Rust Mouse")
-        .default_width(980)
-        .default_height(760)
+        .default_width(1120)
+        .default_height(820)
         .build();
+    let hb = gtk4::HeaderBar::new();
+    let hb_title = gtk4::Label::new(Some("RawAccel (Rust)"));
+    hb_title.add_css_class("title");
+    hb.set_title_widget(Some(&hb_title));
+    window.set_titlebar(Some(&hb));
 
     let root = GtkBox::new(Orientation::Vertical, 10);
-    root.set_margin_top(12); root.set_margin_bottom(12); root.set_margin_start(12); root.set_margin_end(12);
-    root.append(&Label::new(Some("RawAccel (Rust Port)")));
+    root.set_margin_top(14); root.set_margin_bottom(14); root.set_margin_start(14); root.set_margin_end(14);
+    let title = Label::new(Some("RawAccel (Rust Port)"));
+    title.set_halign(gtk4::Align::Start);
+    title.add_css_class("title");
+    root.append(&title);
+    let subtitle = Label::new(Some("Hızlı ayar, net durum göstergesi, evdev/uinput tabanlı Linux daemon"));
+    subtitle.set_halign(gtk4::Align::Start);
+    subtitle.add_css_class("subtitle");
+    root.append(&subtitle);
 
     let path = {
         let p = find_config_path();
@@ -122,6 +142,7 @@ fn build_ui(app: &Application) {
 
     let info = Label::new(Some(&format!("Config: {}", path.display())));
     info.set_xalign(0.0);
+    info.add_css_class("hint");
     root.append(&info);
 
     let profile_row = GtkBox::new(Orientation::Horizontal, 8);
@@ -131,6 +152,7 @@ fn build_ui(app: &Application) {
     let btn_reload = Button::with_label("Yükle");
     let btn_save = Button::with_label("Kaydet");
     let btn_apply = Button::with_label("Ayarları Uygula");
+    btn_apply.add_css_class("suggested-action");
     let btn_start_daemon = Button::with_label("Daemon Başlat (pkexec)");
     let btn_new_preset = Button::with_label("Preset Ekle (natural)");
     profile_row.append(&btn_reload); profile_row.append(&btn_save); profile_row.append(&btn_apply); profile_row.append(&btn_start_daemon); profile_row.append(&btn_new_preset);
@@ -138,7 +160,10 @@ fn build_ui(app: &Application) {
 
     let status = Label::new(Some("Hazır"));
     status.set_xalign(0.0);
+    status.add_css_class("status");
     root.append(&status);
+
+
 
     let grid = Grid::builder().row_spacing(6).column_spacing(8).build();
     let mut row = 0i32;
@@ -244,7 +269,98 @@ fn build_ui(app: &Application) {
     left.append(&grid);
     main_row.append(&left);
     main_row.append(&right);
-    root.append(&main_row);
+    let main_frame = gtk4::Frame::new(Some("Ayarlar ve Grafik"));
+    let main_frame_box = GtkBox::new(Orientation::Vertical, 8);
+    main_frame_box.set_margin_top(8); main_frame_box.set_margin_bottom(8); main_frame_box.set_margin_start(8); main_frame_box.set_margin_end(8);
+    main_frame_box.append(&main_row);
+    main_frame.set_child(Some(&main_frame_box));
+    root.append(&main_frame);
+
+    let status_daemon = Label::new(Some("Daemon: bilinmiyor"));
+    status_daemon.set_xalign(0.0);
+    right.append(&status_daemon);
+
+    let status_service = Label::new(Some("Servis: bilinmiyor"));
+    status_service.set_xalign(0.0);
+    right.append(&status_service);
+
+    let status_config = Label::new(Some("Config: bilinmiyor"));
+    status_config.set_xalign(0.0);
+    status_config.set_wrap(true);
+    right.append(&status_config);
+
+    let status_devices = Label::new(Some("Cihazlar: bilinmiyor"));
+    status_devices.set_xalign(0.0);
+    status_devices.set_wrap(true);
+    status_devices.set_selectable(true);
+    right.append(&status_devices);
+
+    // daemon status polling (manual button for simplicity)
+    {
+        let status_daemon_c = status_daemon.clone();
+        let status_service_c = status_service.clone();
+        let status_config_c = status_config.clone();
+        let status_devices_c = status_devices.clone();
+        let btn = Button::with_label("Durum Yenile");
+        let btn_install = Button::with_label("Servisi Kur/Etkinleştir (pkexec)");
+        let row_status = GtkBox::new(Orientation::Horizontal, 8);
+        row_status.append(&btn);
+        row_status.append(&btn_install);
+        root.append(&row_status);
+
+        let refresh_status = std::rc::Rc::new(move || {
+            match daemon_cmd("active") {
+                Ok(r) => status_daemon_c.set_markup(&format!("<span foreground='green'><b>●</b></span> Daemon: aktif (profil: {})", gtk4::glib::markup_escape_text(&r))),
+                Err(e) => status_daemon_c.set_markup(&format!("<span foreground='red'><b>●</b></span> Daemon: kapalı ({})", gtk4::glib::markup_escape_text(&e))),
+            }
+            let svc = std::process::Command::new("bash").arg("-lc").arg("systemctl is-active rawaccel-rust.service 2>/dev/null || true").output();
+            let svc_s = svc.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+            if svc_s == "active" {
+                status_service_c.set_markup("<span foreground='green'><b>●</b></span> Servis: aktif");
+            } else {
+                let txt = if svc_s.is_empty() { "bilinmiyor".to_string() } else { svc_s };
+                status_service_c.set_markup(&format!("<span foreground='red'><b>●</b></span> Servis: {}", gtk4::glib::markup_escape_text(&txt)));
+            }
+            let p = find_config_path();
+            let exists = p.exists();
+            let color = if exists { "green" } else { "red" };
+            status_config_c.set_markup(&format!("<span foreground='{}'><b>●</b></span> Config: {}", color, gtk4::glib::markup_escape_text(&p.display().to_string())));
+
+            match daemon_cmd("devices") {
+                Ok(r) => {
+                    let txt = r.trim();
+                    if txt.is_empty() || txt == "none" {
+                        status_devices_c.set_markup("<span foreground='red'><b>●</b></span> Yakalanan cihaz: yok");
+                    } else {
+                        status_devices_c.set_markup(&format!("<span foreground='green'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(txt)));
+                    }
+                }
+                Err(e) => {
+                    status_devices_c.set_markup(&format!("<span foreground='red'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(&e)));
+                }
+            }
+        });
+        let rs = refresh_status.clone();
+        btn.connect_clicked(move |_| { (rs)(); });
+        (*refresh_status)();
+
+        let status_c2 = status.clone();
+        btn_install.connect_clicked(move |_| {
+            std::thread::spawn(|| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/home/a".into());
+                let daemon_src = if std::path::Path::new("/usr/bin/rawaccel-daemon").exists() { "/usr/bin/rawaccel-daemon".to_string() } else { format!("{home}/.local/bin/rawaccel-daemon") };
+                let cli_src = if std::path::Path::new("/usr/bin/rawaccel-cli").exists() { "/usr/bin/rawaccel-cli".to_string() } else { format!("{home}/.local/bin/rawaccel-cli") };
+                let cfg_src = if std::path::Path::new("/etc/rawaccel/settings.json").exists() { "/etc/rawaccel/settings.json".to_string() } else { format!("{home}/.config/rawaccel/settings.json") };
+                let cmd = format!(
+                    "install -Dm755 '{daemon_src}' /usr/bin/rawaccel-daemon && install -Dm755 '{cli_src}' /usr/bin/rawaccel-cli && mkdir -p /etc/rawaccel && [ -f /etc/rawaccel/settings.json ] || install -Dm644 '{cfg_src}' /etc/rawaccel/settings.json && cat > /usr/lib/systemd/system/rawaccel-rust.service <<'UNIT'\n[Unit]\nDescription=RawAccel Rust Mouse Daemon\nAfter=multi-user.target\n\n[Service]\nType=simple\nExecStart=/usr/bin/rawaccel-daemon /etc/rawaccel/settings.json\nRestart=on-failure\nRestartSec=1\n\n[Install]\nWantedBy=multi-user.target\nUNIT\n systemctl daemon-reload && systemctl enable --now rawaccel-rust.service"
+                );
+                let _ = std::process::Command::new("pkexec").arg("bash").arg("-c").arg(cmd).spawn();
+            });
+            status_c2.set_text("Servis kurulumu istendi (pkexec). Şifreyi onaylayın, sonra Durum Yenile'ye basın.");
+        });
+    }
+
+
 
     let dev_row = GtkBox::new(Orientation::Horizontal, 8);
     dev_row.append(&Label::new(Some("Cihaz eşleşme (ad/id):")));
@@ -253,11 +369,15 @@ fn build_ui(app: &Application) {
     dev_row.append(&help_btn(&window, "Cihaz eşleşme", "Bu profilin hangi mouse için kullanılacağını belirler. Mouse adı/id içinde bu yazı geçerse bu profil seçilir. Boş bırakırsan aktif profil kullanılır.\nÇocuk anlatımı: Bu ayar hangi mouse'a ait?"));
     root.append(&dev_row);
 
+    let hidpp_frame = gtk4::Frame::new(Some("HID++ / Cihaz Araçları"));
+    let hidpp_box = GtkBox::new(Orientation::Vertical, 8);
+    hidpp_box.set_margin_top(8); hidpp_box.set_margin_bottom(8); hidpp_box.set_margin_start(8); hidpp_box.set_margin_end(8);
+
     let hidpp_row = GtkBox::new(Orientation::Horizontal, 8);
     let btn_hidpp = Button::with_label("HID++ Durumunu Getir");
     let btn_daemon_ping = Button::with_label("Daemon Ping");
     hidpp_row.append(&btn_daemon_ping); hidpp_row.append(&btn_hidpp);
-    root.append(&hidpp_row);
+    hidpp_box.append(&hidpp_row);
 
     let hidpp_set_row = GtkBox::new(Orientation::Horizontal, 8);
     hidpp_set_row.append(&Label::new(Some("HIDRAW:")));
@@ -281,10 +401,16 @@ fn build_ui(app: &Application) {
     hidpp_set_row.append(&btn_set_rate);
     let btn_battery = Button::with_label("Battery Oku");
     hidpp_set_row.append(&btn_battery);
-    root.append(&hidpp_set_row);
+    hidpp_box.append(&hidpp_set_row);
 
+    let hidpp_out_title = Label::new(Some("Çıktı:"));
+    hidpp_out_title.set_xalign(0.0);
+    hidpp_out_title.add_css_class("section-title");
+    hidpp_box.append(&hidpp_out_title);
     let hidpp_out = Label::new(Some("")); hidpp_out.set_xalign(0.0); hidpp_out.set_selectable(true); hidpp_out.set_wrap(true);
-    root.append(&hidpp_out);
+    hidpp_box.append(&hidpp_out);
+    hidpp_frame.set_child(Some(&hidpp_box));
+    root.append(&hidpp_frame);
 
     // Curve preview (right side)
     let curve_title = Label::new(Some("Eğri önizleme (hız -> kazanç)"));
@@ -297,24 +423,6 @@ fn build_ui(app: &Application) {
     drawing.set_vexpand(true);
     right.append(&drawing);
 
-    let status_daemon = Label::new(Some("Daemon: bilinmiyor"));
-    status_daemon.set_xalign(0.0);
-    right.append(&status_daemon);
-
-    let status_service = Label::new(Some("Servis: bilinmiyor"));
-    status_service.set_xalign(0.0);
-    right.append(&status_service);
-
-    let status_config = Label::new(Some("Config: bilinmiyor"));
-    status_config.set_xalign(0.0);
-    status_config.set_wrap(true);
-    right.append(&status_config);
-
-    let status_devices = Label::new(Some("Cihazlar: bilinmiyor"));
-    status_devices.set_xalign(0.0);
-    status_devices.set_wrap(true);
-    status_devices.set_selectable(true);
-    right.append(&status_devices);
 
     let scroll = ScrolledWindow::builder().child(&root).vexpand(true).build();
     window.set_child(Some(&scroll));
@@ -517,8 +625,13 @@ fn build_ui(app: &Application) {
         btn_start_daemon.connect_clicked(move |_| {
             let path = path_c.clone();
             std::thread::spawn(move || {
+                let daemon_bin = if std::path::Path::new("/usr/bin/rawaccel-daemon").exists() {
+                    "/usr/bin/rawaccel-daemon".to_string()
+                } else {
+                    std::env::var("HOME").unwrap_or_else(|_| "/home/a".into()) + "/.local/bin/rawaccel-daemon"
+                };
                 let _ = std::process::Command::new("pkexec")
-                    .arg(std::env::var("HOME").unwrap_or_else(|_| "/home/a".into()) + "/.local/bin/rawaccel-daemon")
+                    .arg(daemon_bin)
                     .arg(path.to_string_lossy().to_string())
                     .spawn();
             });
@@ -703,67 +816,6 @@ fn build_ui(app: &Application) {
         let r = redraw.clone(); mode_combo.connect_changed(move |_| (r)());
         let r = redraw.clone(); raw_passthrough.connect_toggled(move |_| (r)());
         let r = redraw.clone(); profile_combo.connect_changed(move |_| (r)());
-    }
-
-    // daemon status polling (manual button for simplicity)
-    {
-        let status_daemon_c = status_daemon.clone();
-        let status_service_c = status_service.clone();
-        let status_config_c = status_config.clone();
-        let status_devices_c = status_devices.clone();
-        let btn = Button::with_label("Durum Yenile");
-        let btn_install = Button::with_label("Servisi Kur/Etkinleştir (pkexec)");
-        let row_status = GtkBox::new(Orientation::Horizontal, 8);
-        row_status.append(&btn);
-        row_status.append(&btn_install);
-        row_status.append(&status_daemon_c);
-        root.append(&row_status);
-
-        let refresh_status = std::rc::Rc::new(move || {
-            match daemon_cmd("active") {
-                Ok(r) => status_daemon_c.set_markup(&format!("<span foreground='green'><b>●</b></span> Daemon: aktif (profil: {})", gtk4::glib::markup_escape_text(&r))),
-                Err(e) => status_daemon_c.set_markup(&format!("<span foreground='red'><b>●</b></span> Daemon: kapalı ({})", gtk4::glib::markup_escape_text(&e))),
-            }
-            let svc = std::process::Command::new("bash").arg("-lc").arg("systemctl is-active rawaccel-rust.service 2>/dev/null || true").output();
-            let svc_s = svc.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-            if svc_s == "active" {
-                status_service_c.set_markup("<span foreground='green'><b>●</b></span> Servis: aktif");
-            } else {
-                let txt = if svc_s.is_empty() { "bilinmiyor".to_string() } else { svc_s };
-                status_service_c.set_markup(&format!("<span foreground='red'><b>●</b></span> Servis: {}", gtk4::glib::markup_escape_text(&txt)));
-            }
-            let p = find_config_path();
-            let exists = p.exists();
-            let color = if exists { "green" } else { "red" };
-            status_config_c.set_markup(&format!("<span foreground='{}'><b>●</b></span> Config: {}", color, gtk4::glib::markup_escape_text(&p.display().to_string())));
-
-            match daemon_cmd("devices") {
-                Ok(r) => {
-                    let txt = r.trim();
-                    if txt.is_empty() || txt == "none" {
-                        status_devices_c.set_markup("<span foreground='red'><b>●</b></span> Yakalanan cihaz: yok");
-                    } else {
-                        status_devices_c.set_markup(&format!("<span foreground='green'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(txt)));
-                    }
-                }
-                Err(e) => {
-                    status_devices_c.set_markup(&format!("<span foreground='red'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(&e)));
-                }
-            }
-        });
-        let rs = refresh_status.clone();
-        btn.connect_clicked(move |_| { (rs)(); });
-        (*refresh_status)();
-
-        let status_c2 = status.clone();
-        btn_install.connect_clicked(move |_| {
-            std::thread::spawn(|| {
-                let _ = std::process::Command::new("pkexec").arg("bash").arg("-c").arg(
-                    "install -Dm755 /home/a/.local/bin/rawaccel-daemon /usr/bin/rawaccel-daemon && install -Dm755 /home/a/.local/bin/rawaccel-cli /usr/bin/rawaccel-cli && mkdir -p /etc/rawaccel && [ -f /etc/rawaccel/settings.json ] || install -Dm644 /home/a/.config/rawaccel/settings.json /etc/rawaccel/settings.json && systemctl daemon-reload && systemctl enable --now rawaccel-rust.service"
-                ).spawn();
-            });
-            status_c2.set_text("Servis kurulumu istendi (pkexec). Şifreyi onaylayın, sonra Durum Yenile'ye basın.");
-        });
     }
 
     window.present();

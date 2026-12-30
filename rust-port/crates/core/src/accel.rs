@@ -747,16 +747,16 @@ impl Modifier {
             let mut sx = in_vec.x.abs();
             let mut sy = in_vec.y.abs();
             if time > 0.0 { sx /= time; sy /= time; }
+            // NOTE: separate smoothers per axis are not implemented yet; avoid corrupting Y.
             if self.speed_processor.should_smooth_input {
                 sx = self.speed_processor.input_smoother.smooth(sx, time);
-                // note: single smoother instance; simplified
-                sy = sx.max(sy); // approximation fallback
+                sy = self.speed_processor.input_smoother.smooth(sy, time);
             }
             let mut gx = self.accel_x.apply(sx, &self.args.accel_x);
             let mut gy = self.accel_y.apply(sy, &self.args.accel_y);
             if self.speed_processor.should_smooth_scale {
                 gx = self.speed_processor.scale_smoother.smooth(gx, time);
-                gy = gx;
+                gy = self.speed_processor.scale_smoother.smooth(gy, time);
             }
             out_x = in_vec.x * gx;
             out_y = in_vec.y * gy;
