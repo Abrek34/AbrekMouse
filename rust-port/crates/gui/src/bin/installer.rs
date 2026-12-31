@@ -227,6 +227,7 @@ if [ -n "$CALLER" ] && [ "$CALLER" != root ] && id "$CALLER" >/dev/null 2>&1; th
     echo "NOTE: GUI/CLI'nin input grubuyla erişebilmesi için oturumu kapatıp yeniden açın."
 fi
 systemctl daemon-reload || true
+systemctl enable --now rawaccel-rust.service || true
 systemctl try-restart rawaccel-rust.service || true
 echo KURULUM_TAMAM
 "#;

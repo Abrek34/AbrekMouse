@@ -22,12 +22,29 @@ fn ms(v: u64) -> Duration {
     Duration::from_millis(v)
 }
 
+/// Global per-hidraw-path lock registry. Holding the guard for the lifetime
+/// of a `HidppTransport` serializes open + request/response exchanges on the
+/// same `/dev/hidrawN` node across all IPC client threads.
+fn lock_for_path(path: &str) -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, &'static Mutex<()>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mutex: &'static Mutex<()> = {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(path.to_string())
+            .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    };
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct HidppTransport {
     file: File,
     path: String,
     next_sw_id: u8,
     feature_cache: HashMap<(u8, u16), u8>,
     metadata_cache: HashMap<u8, Vec<HidppFeatureMetadata>>,
+    _path_lock: std::sync::MutexGuard<'static, ()>,
 }
 
 /// Only real `/dev/hidrawN` character devices are accepted.  This prevents a
@@ -74,6 +91,7 @@ impl HidppTransport {
         let path = path.as_ref();
         validate_hidraw_path(path)?;
         let path_str = path.to_string_lossy().to_string();
+        let path_lock = lock_for_path(&path_str);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -103,6 +121,7 @@ impl HidppTransport {
             next_sw_id: 1,
             feature_cache: HashMap::new(),
             metadata_cache: HashMap::new(),
+            _path_lock: path_lock,
         })
     }
 
@@ -110,8 +129,26 @@ impl HidppTransport {
         &self.path
     }
 
+    /// Write one complete HID++ report. A hidraw write is a single message, so
+    /// retry only on EINTR and treat a short write as a hard error rather than
+    /// silently splitting the report.
     pub fn write_report(&mut self, report: &[u8]) -> std::io::Result<usize> {
-        self.file.write(report)
+        loop {
+            match self.file.write(report) {
+                Ok(n) if n == report.len() => return Ok(n),
+                Ok(n) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        format!(
+                            "short hidpp write: wrote {n} of {} bytes",
+                            report.len()
+                        ),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub fn read_report(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -203,7 +240,13 @@ impl HidppTransport {
             req[4 + i] = *b;
         }
         match self.write_report(&req) {
-            Ok(_) => {}
+            Ok(n) if n == req.len() => {}
+            Ok(n) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    format!("short hidpp write: wrote {n} of {} bytes", req.len()),
+                ));
+            }
             // Receiver interfaces that do not carry HID++ report a broken pipe.
             // Treat that as "no reply" so callers can try the next target/node.
             Err(e)
@@ -400,7 +443,13 @@ impl HidppTransport {
             req[4 + i] = *b;
         }
         match self.write_report(&req) {
-            Ok(_) => {}
+            Ok(n) if n == req.len() => {}
+            Ok(n) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    format!("short hidpp write: wrote {n} of {} bytes", req.len()),
+                ));
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1682,6 +1731,31 @@ mod tests {
         }
         assert!(validate_hidraw_path(Path::new("/dev/hidraw0")).is_ok());
         assert!(validate_hidraw_path(Path::new("/dev/hidraw12")).is_ok());
+    }
+
+    #[test]
+    fn per_path_locks_serialize_same_path_and_allow_other_paths() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let path_a = "/dev/hidraw-test-serial-a".to_string();
+        let path_b = "/dev/hidraw-test-serial-b".to_string();
+        let held = lock_for_path(&path_a);
+        let (tx, rx) = mpsc::channel();
+        let path_a2 = path_a.clone();
+        let waiter = std::thread::spawn(move || {
+            let _guard = lock_for_path(&path_a2);
+            let _ = tx.send(());
+        });
+        // While the first guard is held, a second acquisition must block.
+        assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("waiter must acquire the lock after release");
+        waiter.join().unwrap();
+
+        // A different hidraw path must not be blocked by the first path.
+        let _a = lock_for_path(&path_a);
+        let _b = lock_for_path(&path_b);
     }
 
     #[test]

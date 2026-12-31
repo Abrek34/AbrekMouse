@@ -109,10 +109,6 @@ fn daemon_cmd_timeout(cmd: &str, timeout: Duration) -> Result<String, String> {
     daemon_send_raw(format!("{cmd}\n").as_bytes(), timeout)
 }
 
-fn daemon_cmd(cmd: &str) -> Result<String, String> {
-    daemon_cmd_timeout(cmd, Duration::from_secs(20))
-}
-
 /// Run an IPC query on a helper thread and deliver the result back on the GTK
 /// main thread, so slow HID++ operations never freeze the window.
 fn spawn_daemon_cmd<F>(cmd: String, timeout: Duration, cb: F)
@@ -1067,8 +1063,8 @@ fn build_ui(app: &Application) {
         "Hangi ivme türünü kullanacağını seçer.\n- noaccel: İvme yok.\n- classic: Klasik ivme.\n- power: Power ivmesi.\n- natural/jump/synchronous: RawAccel ileri modları.\n- lookup: tablo tabanlı eğri (JSON’dan).\nÇocuk anlatımı: Mouse hızlı gidince nasıl hızlanacağını seçen kural.", &window);
     row += 1;
 
-    let output_dpi = add_spin(&grid, row, "Output DPI", 1.0, 100000.0, 50.0, 1000.0, 2,
-        "Çıkış DPI değeri. Mouse'un temel hassasiyet ölçeğidir. Yüksek olursa genel hareket daha hızlı hissedilebilir.\nÇocuk anlatımı: Mouse'un genel hız ayarı.", &window); row+=1;
+    let output_dpi = add_spin(&grid, row, "Output DPI", 0.0, 100000.0, 50.0, 1000.0, 2,
+        "Çıkış DPI değeri. Mouse'un temel hassasiyet ölçeğidir. Yüksek olursa genel hareket daha hızlı hissedilebilir. 0 = çıkış DPI normalizasyonu kapalı (1:1).\nÇocuk anlatımı: Mouse'un genel hız ayarı. 0 seçilirse ekstra hız ölçeklemesi yapılmaz.", &window); row+=1;
 
     let rotation = add_spin(&grid, row, "Rotation (derece)", -360.0, 360.0, 1.0, 0.0, 2,
         "Mouse hareketini döndürür. Örn 10 derece sağa yatırır.\nÇocuk anlatımı: Mouse yönünü hafif çevirir.", &window); row+=1;
@@ -1127,7 +1123,7 @@ fn build_ui(app: &Application) {
     left.append(&power_box);
 
     // Advanced + LUT
-    let (adv_box, adv_body) = make_card("Gelişmiş Mod Ayarları (natural / jump / synchronous)");
+    let (adv_box, adv_body) = make_card("Gelişmiş Mod Ayarları (natural / jump / synchronous / lookup)");
     let adv_grid = Grid::builder().row_spacing(9).column_spacing(12).build();
     adv_grid.set_hexpand(true);
     let decay_rate = add_spin(&adv_grid, 0, "Decay Rate", 0.0, 10.0, 0.001, 0.1, 4,
@@ -1664,7 +1660,7 @@ fi
             let m = mode_combo.active_id().map(|s| s.to_string()).unwrap_or_else(|| "noaccel".into());
             classic_box.set_visible(m == "classic");
             power_box.set_visible(m == "power");
-            adv_box.set_visible(matches!(m.as_str(), "natural" | "jump" | "synchronous"));
+            adv_box.set_visible(matches!(m.as_str(), "natural" | "jump" | "synchronous" | "lookup"));
         }
     };
 
@@ -2036,7 +2032,13 @@ fi
     {
         let status_c = status.clone();
         btn_daemon_ping.connect_clicked(move |_| {
-            match daemon_cmd("ping") { Ok(r) => status_c.set_text(&format!("Daemon: {r}")), Err(e) => status_c.set_text(&format!("Daemon hata: {e}")) }
+            let status_cb = status_c.clone();
+            spawn_daemon_cmd("ping".into(), Duration::from_secs(2), move |res| {
+                match res {
+                    Ok(r) => status_cb.set_text(&format!("Daemon: {r}")),
+                    Err(e) => status_cb.set_text(&format!("Daemon hata: {e}")),
+                }
+            });
         });
     }
     {
@@ -2106,14 +2108,19 @@ fi
         let rc = rate_combo.clone();
         let he = hidraw_combo.clone();
         btn_hidpp.connect_clicked(move |_| {
-            match daemon_cmd("hidpp-status") {
-                Ok(r) => {
-                    let path = he.active_id().map(|s| s.to_string()).unwrap_or_default();
-                    update_rate_combo_from_status(&rc, &path, &r);
-                    out.set_text(&r);
+            let out_cb = out.clone();
+            let rc_cb = rc.clone();
+            let he_cb = he.clone();
+            spawn_daemon_cmd("hidpp-status".into(), Duration::from_secs(20), move |res| {
+                match res {
+                    Ok(r) => {
+                        let path = he_cb.active_id().map(|s| s.to_string()).unwrap_or_default();
+                        update_rate_combo_from_status(&rc_cb, &path, &r);
+                        out_cb.set_text(&r);
+                    }
+                    Err(e) => out_cb.set_text(&format!("Hata: {e}")),
                 }
-                Err(e) => out.set_text(&format!("Hata: {e}")),
-            }
+            });
         });
     }
     {
@@ -2123,10 +2130,13 @@ fi
         btn_set_dpi.connect_clicked(move |_| {
             let path = he.active_id().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
             let dpi = ds.value() as u16;
-            match daemon_cmd(&format!("set-dpi {} {}", path, dpi)) {
-                Ok(r) => status_c.set_text(&format!("DPI: {r}")),
-                Err(e) => status_c.set_text(&format!("DPI hata: {e}")),
-            }
+            let status_cb = status_c.clone();
+            spawn_daemon_cmd(format!("set-dpi {path} {dpi}"), Duration::from_secs(20), move |res| {
+                match res {
+                    Ok(r) => status_cb.set_text(&format!("DPI: {r}")),
+                    Err(e) => status_cb.set_text(&format!("DPI hata: {e}")),
+                }
+            });
         });
     }
     {
@@ -2136,10 +2146,13 @@ fi
         btn_set_rate.connect_clicked(move |_| {
             let path = he.active_id().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
             let hz = rc.active_id().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1000);
-            match daemon_cmd(&format!("set-rate-hz {} {}", path, hz)) {
-                Ok(r) => status_c.set_text(&format!("Rate {hz} Hz: {r}")),
-                Err(e) => status_c.set_text(&format!("Rate hata: {e}")),
-            }
+            let status_cb = status_c.clone();
+            spawn_daemon_cmd(format!("set-rate-hz {path} {hz}"), Duration::from_secs(20), move |res| {
+                match res {
+                    Ok(r) => status_cb.set_text(&format!("Rate {hz} Hz: {r}")),
+                    Err(e) => status_cb.set_text(&format!("Rate hata: {e}")),
+                }
+            });
         });
     }
     {
@@ -2147,55 +2160,62 @@ fi
         let he = hidraw_combo.clone();
         btn_battery.connect_clicked(move |_| {
             let path = he.active_id().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
-            match daemon_cmd(&format!("battery {}", path)) {
-                Ok(r) => out.set_text(&format!("Battery: {r}")),
-                Err(e) => out.set_text(&format!("Battery hata: {e}")),
-            }
+            let out_cb = out.clone();
+            spawn_daemon_cmd(format!("battery {path}"), Duration::from_secs(20), move |res| {
+                match res {
+                    Ok(r) => out_cb.set_text(&format!("Battery: {r}")),
+                    Err(e) => out_cb.set_text(&format!("Battery hata: {e}")),
+                }
+            });
         });
     }
     {
         let hc = hidraw_combo.clone();
         let status_c = status.clone();
         btn_scan.connect_clicked(move |_| {
-            match daemon_cmd("hidraw") {
-                Ok(r) => {
-                    hc.remove_all();
-                    let mut first_id: Option<String> = None;
-                    let mut preferred_id: Option<String> = None;
-                    for line in r.lines() {
-                        let p = line.split_whitespace().next().unwrap_or("").trim();
-                        if !p.starts_with("/dev/hidraw") { continue; }
-                        let name = line
-                            .split_once("name=")
-                            .map(|(_, n)| n.trim())
-                            .unwrap_or("");
-                        let label = if name.is_empty() {
-                            p.to_string()
-                        } else {
-                            format!("{}  —  {}", p, name)
-                        };
-                        if first_id.is_none() { first_id = Some(p.to_string()); }
-                        // Prefer the actual peripheral node ("Logitech PRO X 2")
-                        // over the generic receiver shell nodes ("Logitech USB
-                        // Receiver"), which reject HID++ writes with EPIPE.
-                        if preferred_id.is_none()
-                            && !name.is_empty()
-                            && !name.to_ascii_lowercase().contains("receiver")
-                        {
-                            preferred_id = Some(p.to_string());
+            let hc_cb = hc.clone();
+            let status_cb = status_c.clone();
+            spawn_daemon_cmd("hidraw".into(), Duration::from_secs(20), move |res| {
+                match res {
+                    Ok(r) => {
+                        hc_cb.remove_all();
+                        let mut first_id: Option<String> = None;
+                        let mut preferred_id: Option<String> = None;
+                        for line in r.lines() {
+                            let p = line.split_whitespace().next().unwrap_or("").trim();
+                            if !p.starts_with("/dev/hidraw") { continue; }
+                            let name = line
+                                .split_once("name=")
+                                .map(|(_, n)| n.trim())
+                                .unwrap_or("");
+                            let label = if name.is_empty() {
+                                p.to_string()
+                            } else {
+                                format!("{}  —  {}", p, name)
+                            };
+                            if first_id.is_none() { first_id = Some(p.to_string()); }
+                            // Prefer the actual peripheral node ("Logitech PRO X 2")
+                            // over the generic receiver shell nodes ("Logitech USB
+                            // Receiver"), which reject HID++ writes with EPIPE.
+                            if preferred_id.is_none()
+                                && !name.is_empty()
+                                && !name.to_ascii_lowercase().contains("receiver")
+                            {
+                                preferred_id = Some(p.to_string());
+                            }
+                            hc_cb.append(Some(p), &label);
                         }
-                        hc.append(Some(p), &label);
+                        if let Some(id) = preferred_id.or(first_id) {
+                            hc_cb.set_active_id(Some(&id));
+                        } else {
+                            hc_cb.append(Some("/dev/hidraw0"), "/dev/hidraw0");
+                            hc_cb.set_active_id(Some("/dev/hidraw0"));
+                        }
+                        status_cb.set_text("HIDRAW cihazları tarandı.");
                     }
-                    if let Some(id) = preferred_id.or(first_id) {
-                        hc.set_active_id(Some(&id));
-                    } else {
-                        hc.append(Some("/dev/hidraw0"), "/dev/hidraw0");
-                        hc.set_active_id(Some("/dev/hidraw0"));
-                    }
-                    status_c.set_text("HIDRAW cihazları tarandı.");
+                    Err(e) => status_cb.set_text(&format!("Tarama hata: {e}")),
                 }
-                Err(e) => status_c.set_text(&format!("Tarama hata: {e}")),
-            }
+            });
         });
     }
 

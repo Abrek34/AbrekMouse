@@ -10,7 +10,7 @@ use crate::latency::LatencyStats;
 use crate::state::{find_profile, neutral_profile, DeviceSnapshot, TelemetrySnapshot};
 use anyhow::{Context, Result};
 use evdev::uinput::{VirtualDevice, VirtualDeviceBuilder};
-use evdev::{Device, EventType, InputEvent, Key, RelativeAxisType};
+use evdev::{AttributeSet, Device, EventType, InputEvent, Key, RelativeAxisType};
 use rawaccel_core::accel::Modifier;
 use rawaccel_core::config::{AppConfig, DeviceConfig, DeviceProfile};
 use rawaccel_core::math::Vec2d;
@@ -365,6 +365,147 @@ fn event_us(ev: &InputEvent) -> Option<u64> {
         .map(|d| d.as_micros() as u64)
 }
 
+/// Pure per-report event accumulator. Kept separate from the evdev/uinput
+/// handles so SYN_DROPPED, button-state resync and event filtering can be
+/// unit-tested without hardware.
+struct EventState {
+    dx: f64,
+    dy: f64,
+    pending: Vec<(EventType, u16, i32)>,
+    pressed_keys: HashSet<u16>,
+    syncing_lost: bool,
+    supported_keys: Option<AttributeSet<Key>>,
+    supported_rel_axes: Option<AttributeSet<RelativeAxisType>>,
+}
+
+enum EventAction {
+    Continue,
+    Flush,
+    Resync,
+}
+
+impl EventState {
+    fn new(
+        supported_keys: Option<AttributeSet<Key>>,
+        supported_rel_axes: Option<AttributeSet<RelativeAxisType>>,
+        pressed_keys: HashSet<u16>,
+    ) -> Self {
+        Self {
+            dx: 0.0,
+            dy: 0.0,
+            pending: Vec::with_capacity(8),
+            pressed_keys,
+            syncing_lost: false,
+            supported_keys,
+            supported_rel_axes,
+        }
+    }
+
+    fn key_supported(&self, code: u16) -> bool {
+        self.supported_keys
+            .as_ref()
+            .map(|keys| keys.contains(Key(code)))
+            .unwrap_or(true)
+    }
+
+    fn rel_supported(&self, code: u16) -> bool {
+        self.supported_rel_axes
+            .as_ref()
+            .map(|axes| axes.contains(RelativeAxisType(code)))
+            .unwrap_or(true)
+    }
+
+    fn push_pending(&mut self, et: EventType, code: u16, val: i32) {
+        if self.pending.len() < MAX_PENDING_EVENTS {
+            self.pending.push((et, code, val));
+        }
+    }
+
+    fn handle_event(&mut self, et: EventType, code: u16, val: i32) -> EventAction {
+        if et.0 == EV_SYN {
+            if code == SYN_DROPPED {
+                // Discard the partial/dropped report. Keep the last known
+                // pressed-key set so the resync after the next SYN_REPORT can
+                // emit the correct press/release delta.
+                self.dx = 0.0;
+                self.dy = 0.0;
+                self.pending.clear();
+                self.syncing_lost = true;
+            } else if code == SYN_REPORT {
+                if self.syncing_lost {
+                    self.syncing_lost = false;
+                    return EventAction::Resync;
+                }
+                return EventAction::Flush;
+            }
+            return EventAction::Continue;
+        }
+        if self.syncing_lost {
+            return EventAction::Continue;
+        }
+        if et.0 == EV_REL && code == REL_X {
+            self.dx += val as f64;
+            return EventAction::Continue;
+        }
+        if et.0 == EV_REL && code == REL_Y {
+            self.dy += val as f64;
+            return EventAction::Continue;
+        }
+        if et.0 == EventType::KEY.0 {
+            if !self.key_supported(code) {
+                return EventAction::Continue;
+            }
+            match val {
+                0 => {
+                    self.pressed_keys.remove(&code);
+                }
+                1 => {
+                    self.pressed_keys.insert(code);
+                }
+                _ => {}
+            }
+            self.push_pending(et, code, val);
+            return EventAction::Continue;
+        }
+        // Pass through only other supported relative axes (wheel/tilt); never
+        // forward EV_MSC/EV_LED/etc. that the virtual device does not declare.
+        if et.0 == EV_REL && self.rel_supported(code) {
+            self.push_pending(et, code, val);
+        }
+        EventAction::Continue
+    }
+
+    /// Rebuild pending key events from the kernel's current button state after
+    /// a SYN_DROPPED boundary.
+    fn resync_keys(&mut self, current: &AttributeSet<Key>) {
+        let mut now: Vec<u16> = current.iter().map(|k| k.0).collect();
+        now.sort_unstable();
+        let mut released: Vec<u16> = self.pressed_keys.iter().copied().collect();
+        released.sort_unstable();
+        released.retain(|code| !now.contains(code));
+        for code in released {
+            if self.key_supported(code) {
+                self.push_pending(EventType::KEY, code, 0);
+            }
+        }
+        for code in &now {
+            if !self.pressed_keys.contains(code) && self.key_supported(*code) {
+                self.push_pending(EventType::KEY, *code, 1);
+            }
+        }
+        self.pressed_keys = now.into_iter().collect();
+    }
+}
+
+fn is_transient_emit_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
 /// State for one grabbed physical mouse and its virtual output.
 pub struct DeviceState {
     pub name: String,
@@ -379,9 +520,8 @@ pub struct DeviceState {
     pub raw_passthrough: bool,
     rem_x: f64,
     rem_y: f64,
-    dx: f64,
-    dy: f64,
-    pending: Vec<(EventType, u16, i32)>,
+    events: EventState,
+    last_emit_err_log: Option<Instant>,
     last_frame_us: Option<u64>,
     last_flush_inst: Instant,
     pub telemetry: TelemetrySnapshot,
@@ -423,7 +563,14 @@ impl DeviceState {
         set_nonblocking(dev.as_raw_fd());
         unsafe {
             let clk: libc::c_int = libc::CLOCK_MONOTONIC;
-            let _ = libc::ioctl(dev.as_raw_fd(), EVIOCSCLOCKID as _, &clk);
+            let rc = libc::ioctl(dev.as_raw_fd(), EVIOCSCLOCKID as _, &clk);
+            if rc < 0 {
+                eprintln!(
+                    "[rawaccel] EVIOCSCLOCKID failed for {}: {}",
+                    cand.open_path,
+                    std::io::Error::last_os_error()
+                );
+            }
         }
 
         let det_dpi = detect_dpi_sysfs(&cand.open_path);
@@ -433,6 +580,16 @@ impl DeviceState {
         let vdev = create_virtual_device(&dev, &cand.name)?;
         dev.grab()
             .with_context(|| format!("grab failed (already grabbed or permission?): {}", cand.open_path))?;
+
+        let supported_keys: Option<AttributeSet<Key>> =
+            dev.supported_keys().map(|keys| keys.iter().collect());
+        let supported_rel_axes: Option<AttributeSet<RelativeAxisType>> = dev
+            .supported_relative_axes()
+            .map(|axes| axes.iter().collect());
+        let pressed_keys: HashSet<u16> = dev
+            .get_key_state()
+            .map(|keys| keys.iter().map(|k| k.0).collect())
+            .unwrap_or_default();
 
         let modifier = Modifier::new_with_dpi(&profile.prof, profile.dev_cfg.dpi_factor());
         let raw_passthrough = profile.prof.raw_passthrough;
@@ -450,9 +607,8 @@ impl DeviceState {
             raw_passthrough,
             rem_x: 0.0,
             rem_y: 0.0,
-            dx: 0.0,
-            dy: 0.0,
-            pending: Vec::new(),
+            events: EventState::new(supported_keys, supported_rel_axes, pressed_keys),
+            last_emit_err_log: None,
             last_frame_us: Some(now_us),
             last_flush_inst: Instant::now(),
             telemetry: TelemetrySnapshot::default(),
@@ -576,11 +732,11 @@ impl DeviceState {
         anchor: &mut Instant,
     ) -> bool {
         out.clear();
-        for (et, code, val) in self.pending.drain(..) {
+        for (et, code, val) in self.events.pending.drain(..) {
             out.push(InputEvent::new(et, code, val));
         }
 
-        let has_motion = self.dx != 0.0 || self.dy != 0.0;
+        let has_motion = self.events.dx != 0.0 || self.events.dy != 0.0;
         let mut interval_us: Option<u64> = None;
         let dt_raw = match (self.last_frame_us, frame_ts_us) {
             (Some(last), Some(cur)) if cur > last => {
@@ -619,10 +775,10 @@ impl DeviceState {
 
         let dt_ms = self.profile.dev_cfg.effective_time_ms(dt_raw);
         if has_motion {
-            let raw = Vec2d::new(self.dx, self.dy);
+            let raw = Vec2d::new(self.events.dx, self.events.dy);
             let dpi_factor = self.profile.dev_cfg.dpi_factor();
             let (oxf, oyf) = if passthrough {
-                (self.dx, self.dy)
+                (self.events.dx, self.events.dy)
             } else {
                 let mut res = self.modifier.modify_with_dpi(raw, dt_ms, dpi_factor);
                 if !res.x.is_finite() || !res.y.is_finite() {
@@ -680,11 +836,28 @@ impl DeviceState {
                 };
             }
         }
-        self.dx = 0.0;
-        self.dy = 0.0;
+        self.events.dx = 0.0;
+        self.events.dy = 0.0;
 
         if !out.is_empty() {
             if let Err(e) = self.vdev.emit(out) {
+                if is_transient_emit_error(&e) {
+                    // Transient uinput back-pressure: drop this report and keep
+                    // the device attached instead of tearing down the grab.
+                    let should_log = self
+                        .last_emit_err_log
+                        .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if should_log {
+                        eprintln!(
+                            "[rawaccel] virtual write transient error for {} (report dropped): {e}",
+                            self.name
+                        );
+                        self.last_emit_err_log = Some(Instant::now());
+                    }
+                    *anchor = Instant::now();
+                    return true;
+                }
                 eprintln!(
                     "[rawaccel] virtual write failed for {}: {e}",
                     self.name
@@ -727,29 +900,27 @@ impl DeviceState {
                 let et = ev.event_type();
                 let code = ev.code();
                 let val = ev.value();
-                if et.0 == EV_SYN {
-                    if code == SYN_REPORT {
+                match self.events.handle_event(et, code, val) {
+                    EventAction::Continue => {}
+                    EventAction::Flush => {
                         let ts = event_us(ev);
                         if !self.flush_report(ts, out_scratch, &mut anchor) {
                             return ProcessResult::Disconnected;
                         }
-                    } else if code == SYN_DROPPED {
-                        self.dx = 0.0;
-                        self.dy = 0.0;
-                        self.pending.clear();
                     }
-                    continue;
-                }
-                if et.0 == EV_REL && code == REL_X {
-                    self.dx += val as f64;
-                    continue;
-                }
-                if et.0 == EV_REL && code == REL_Y {
-                    self.dy += val as f64;
-                    continue;
-                }
-                if self.pending.len() < MAX_PENDING_EVENTS {
-                    self.pending.push((et, code, val));
+                    EventAction::Resync => {
+                        let ts = event_us(ev);
+                        match self.dev.get_key_state() {
+                            Ok(keys) => self.events.resync_keys(&keys),
+                            Err(e) => eprintln!(
+                                "[rawaccel] failed to resync key state for {}: {e}",
+                                self.name
+                            ),
+                        }
+                        if !self.flush_report(ts, out_scratch, &mut anchor) {
+                            return ProcessResult::Disconnected;
+                        }
+                    }
                 }
             }
             if drained >= MAX_DRAIN_PER_BATCH {
@@ -776,4 +947,131 @@ pub fn open_sets(devices: &std::collections::HashMap<i32, DeviceState>) -> (Hash
         ids.insert(d.device_id.clone());
     }
     (paths, ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(list: &[Key]) -> AttributeSet<Key> {
+        list.iter().copied().collect()
+    }
+
+    fn axes(list: &[RelativeAxisType]) -> AttributeSet<RelativeAxisType> {
+        list.iter().copied().collect()
+    }
+
+    fn state(keys_list: &[Key], axes_list: &[RelativeAxisType]) -> EventState {
+        EventState::new(
+            Some(keys(keys_list)),
+            Some(axes(axes_list)),
+            HashSet::new(),
+        )
+    }
+
+    const SYN: EventType = EventType::SYNCHRONIZATION;
+    const KEY: EventType = EventType::KEY;
+    const REL: EventType = EventType::RELATIVE;
+
+    #[test]
+    fn syn_dropped_discards_until_next_syn_report_then_resyncs_keys() {
+        let mut s = state(&[Key::BTN_LEFT, Key::BTN_RIGHT], &[RelativeAxisType::REL_X, RelativeAxisType::REL_Y]);
+        assert!(matches!(s.handle_event(KEY, Key::BTN_LEFT.0, 1), EventAction::Continue));
+        assert_eq!(s.pressed_keys, HashSet::from([Key::BTN_LEFT.0]));
+        assert!(matches!(s.handle_event(SYN, SYN_REPORT, 0), EventAction::Flush));
+        s.pending.clear();
+
+        assert!(matches!(s.handle_event(REL, REL_X, 12), EventAction::Continue));
+        assert!(matches!(s.handle_event(SYN, SYN_DROPPED, 0), EventAction::Continue));
+        assert_eq!(s.dx, 0.0);
+        assert!(s.pending.is_empty());
+        assert!(s.syncing_lost);
+
+        // Everything after SYN_DROPPED and before the next SYN_REPORT is ignored.
+        assert!(matches!(s.handle_event(REL, REL_X, 99), EventAction::Continue));
+        assert!(matches!(s.handle_event(KEY, Key::BTN_RIGHT.0, 1), EventAction::Continue));
+        assert!(matches!(s.handle_event(SYN, 1, 0), EventAction::Continue));
+        assert_eq!(s.dx, 0.0);
+        assert!(s.pending.is_empty());
+
+        // Next SYN_REPORT leaves the lost state and requests a kernel resync.
+        assert!(matches!(s.handle_event(SYN, SYN_REPORT, 0), EventAction::Resync));
+        assert!(!s.syncing_lost);
+        s.resync_keys(&keys(&[Key::BTN_RIGHT]));
+        // BTN_LEFT was released and BTN_RIGHT pressed while events were lost.
+        assert_eq!(
+            s.pending,
+            vec![
+                (KEY, Key::BTN_LEFT.0, 0),
+                (KEY, Key::BTN_RIGHT.0, 1),
+            ]
+        );
+        assert_eq!(s.pressed_keys, HashSet::from([Key::BTN_RIGHT.0]));
+
+        // Subsequent normal reports work again.
+        assert!(matches!(s.handle_event(REL, REL_Y, 4), EventAction::Continue));
+        assert!(matches!(s.handle_event(SYN, SYN_REPORT, 0), EventAction::Flush));
+        assert_eq!(s.dy, 4.0);
+    }
+
+    #[test]
+    fn pending_filters_unsupported_and_non_input_events() {
+        let mut s = state(
+            &[Key::BTN_LEFT],
+            &[RelativeAxisType::REL_X, RelativeAxisType::REL_Y, RelativeAxisType::REL_WHEEL],
+        );
+        assert!(matches!(s.handle_event(EventType::MISC, 0x04, 1), EventAction::Continue));
+        assert!(matches!(s.handle_event(KEY, Key::KEY_A.0, 1), EventAction::Continue));
+        assert!(matches!(s.handle_event(REL, RelativeAxisType::REL_Z.0, 3), EventAction::Continue));
+        assert!(s.pending.is_empty());
+
+        assert!(matches!(s.handle_event(KEY, Key::BTN_LEFT.0, 1), EventAction::Continue));
+        assert!(matches!(s.handle_event(REL, RelativeAxisType::REL_WHEEL.0, -1), EventAction::Continue));
+        assert!(matches!(s.handle_event(REL, REL_X, 2), EventAction::Continue));
+        assert!(matches!(s.handle_event(REL, REL_Y, 5), EventAction::Continue));
+        assert_eq!(
+            s.pending,
+            vec![
+                (KEY, Key::BTN_LEFT.0, 1),
+                (REL, RelativeAxisType::REL_WHEEL.0, -1),
+            ]
+        );
+        assert_eq!((s.dx, s.dy), (2.0, 5.0));
+        assert_eq!(s.pressed_keys, HashSet::from([Key::BTN_LEFT.0]));
+    }
+
+    #[test]
+    fn key_release_updates_pressed_state_and_pending() {
+        let mut s = state(&[Key::BTN_LEFT], &[]);
+        s.handle_event(KEY, Key::BTN_LEFT.0, 1);
+        s.handle_event(KEY, Key::BTN_LEFT.0, 0);
+        s.handle_event(KEY, Key::BTN_LEFT.0, 2); // autorepeat does not alter state
+        assert_eq!(
+            s.pending,
+            vec![
+                (KEY, Key::BTN_LEFT.0, 1),
+                (KEY, Key::BTN_LEFT.0, 0),
+                (KEY, Key::BTN_LEFT.0, 2),
+            ]
+        );
+        assert!(s.pressed_keys.is_empty());
+    }
+
+    #[test]
+    fn transient_emit_errors_are_classified() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            assert!(is_transient_emit_error(&std::io::Error::new(kind, "x")));
+        }
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidInput,
+        ] {
+            assert!(!is_transient_emit_error(&std::io::Error::new(kind, "x")));
+        }
+    }
 }

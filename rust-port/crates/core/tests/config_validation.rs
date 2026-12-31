@@ -1,7 +1,7 @@
 use rawaccel_core::config::{
     app_config_from_json, from_windows_json, load_config, to_windows_json, to_windows_value,
     validate_config, validate_config_file, validate_config_json, validate_device_config,
-    validate_profile, AccelArgs, AccelMode, AppConfig, CapMode, DeviceConfig, DeviceProfile,
+    validate_device_profile, validate_profile, AccelArgs, AccelMode, AppConfig, CapMode, DeviceConfig, DeviceProfile,
     Profile, SpeedArgs, DEFAULT_TIME_MAX, DEFAULT_TIME_MIN,
 };
 use rawaccel_core::math::Vec2d;
@@ -771,6 +771,26 @@ fn config_level_validation_reports_structural_errors() {
         &validate_config(&cfg),
         "active_profile 'missing' does not match any profile"
     ));
+
+    // Overlong profile names are reported for both outer and inner names
+    // (multi-byte characters counted as characters, matching sanitize/CLI).
+    let mut cfg = AppConfig::default();
+    let long = "ş".repeat(rawaccel_core::config::MAX_NAME_LEN + 1);
+    cfg.profiles[0].name = long.clone();
+    cfg.profiles[0].prof.name = long;
+    let errs = validate_config(&cfg);
+    assert_eq!(
+        errs.iter().filter(|e| e.contains("profile name is too long")).count(),
+        2,
+        "{errs:?}"
+    );
+    assert!(validate_device_profile(&{
+        let mut dp = DeviceProfile::default();
+        dp.name = "ğ".repeat(rawaccel_core::config::MAX_NAME_LEN + 1);
+        dp
+    })
+    .iter()
+    .any(|e| e.contains("profile name is too long")));
 
     // File validation must report raw invalid values, not sanitized ones.
     let mut value = serde_json::to_value(AppConfig::default()).unwrap();

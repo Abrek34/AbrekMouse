@@ -17,6 +17,9 @@ pub const LUT_RAW_DATA_CAPACITY: usize = 514;
 pub const LUT_POINTS_CAPACITY: usize = LUT_RAW_DATA_CAPACITY / 2;
 pub const MAX_PROFILES: usize = 256;
 pub const MAX_PROFILES_FILE: usize = 65536;
+/// Hard upper bound for a config file/JSON payload (4 MiB). Applies to every
+/// load/validate/parse path so an oversized file cannot be read into memory.
+pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_NORM: f64 = 16.0;
 pub const NORMALIZED_DPI: f64 = 1000.0;
 
@@ -87,6 +90,24 @@ fn default_time_min() -> f64 { DEFAULT_TIME_MIN }
 fn default_time_max() -> f64 { DEFAULT_TIME_MAX }
 fn default_name() -> String { "default".to_string() }
 fn default_version() -> String { "1.0.0".to_string() }
+
+/// Return the longest prefix of `s` containing at most `max_chars` Unicode
+/// scalar values. Unlike `String::truncate(MAX_NAME_LEN)`, this never splits a
+/// multi-byte UTF-8 code point (and matches the C++ `MAX_NAME_LEN` character
+/// limit rather than a raw byte count).
+pub fn truncate_utf8(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn truncate_string_chars(s: &mut String, max_chars: usize) {
+    let keep = truncate_utf8(s, max_chars).len();
+    if keep < s.len() {
+        s.truncate(keep);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -266,7 +287,7 @@ impl Default for Profile {
 impl Profile {
     pub fn sanitize(&mut self) {
         if self.name.is_empty() { self.name = "default".into(); }
-        if self.name.len() > MAX_NAME_LEN { self.name.truncate(MAX_NAME_LEN); }
+        truncate_string_chars(&mut self.name, MAX_NAME_LEN);
         fn finite_or(v: f64, def: f64) -> f64 { if v.is_finite() { v } else { def } }
         self.domain_weights.x = finite_or(self.domain_weights.x, 1.0).clamp(0.0, 100.0);
         self.domain_weights.y = finite_or(self.domain_weights.y, 1.0).clamp(0.0, 100.0);
@@ -447,6 +468,7 @@ impl DeviceProfile {
         self.dev_cfg.sanitize();
         self.prof.sanitize();
         if self.name.is_empty() { self.name = self.prof.name.clone(); }
+        truncate_string_chars(&mut self.name, MAX_NAME_LEN);
     }
 }
 
@@ -647,6 +669,11 @@ fn validate_profile_inner(p: &Profile, path: &str, out: &mut Vec<String>) {
     let mut err = |msg: &str| out.push(format!("{path}: {msg}"));
     if p.name.is_empty() {
         err("profile name can not be empty");
+    } else if p.name.chars().count() > MAX_NAME_LEN {
+        err(&format!(
+            "profile name is too long ({} characters, max {MAX_NAME_LEN})",
+            p.name.chars().count()
+        ));
     }
     if !p.speed_min.is_finite() {
         err("min speed must be finite");
@@ -743,6 +770,12 @@ pub fn validate_device_config(dc: &DeviceConfig) -> Vec<String> {
 
 pub fn validate_device_profile(dp: &DeviceProfile) -> Vec<String> {
     let mut out = Vec::new();
+    if !dp.name.is_empty() && dp.name.chars().count() > MAX_NAME_LEN {
+        out.push(format!(
+            "device: profile name is too long ({} characters, max {MAX_NAME_LEN})",
+            dp.name.chars().count()
+        ));
+    }
     validate_device_config_inner(&dp.dev_cfg, "device", &mut out);
     validate_profile_inner(&dp.prof, "profile", &mut out);
     out
@@ -765,6 +798,12 @@ pub fn validate_config(cfg: &AppConfig) -> Vec<String> {
         } else {
             format!("profiles[{i}] ({})", dp.name)
         };
+        if !dp.name.is_empty() && dp.name.chars().count() > MAX_NAME_LEN {
+            out.push(format!(
+                "{label}: profile name is too long ({} characters, max {MAX_NAME_LEN})",
+                dp.name.chars().count()
+            ));
+        }
         if !dp.name.is_empty() && !seen_names.insert(dp.name.as_str()) {
             out.push(format!("{label}: duplicate profile name"));
         }
@@ -1232,6 +1271,12 @@ fn parse_app_config_value(value: Value, max_profiles: usize) -> anyhow::Result<A
 }
 
 fn parse_config_str(text: &str, max_profiles: usize) -> anyhow::Result<AppConfig> {
+    if text.len() > MAX_CONFIG_BYTES {
+        anyhow::bail!(
+            "Config is too large ({} bytes, max {MAX_CONFIG_BYTES}).",
+            text.len()
+        );
+    }
     let value: Value = serde_json::from_str(text)?;
     parse_app_config_value(value, max_profiles)
 }
@@ -1326,9 +1371,9 @@ pub fn validate_config_path(path: &Path, require_existing_parent: bool) -> Resul
                 }
             }
             let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
-            if meta.len() > 4 * 1024 * 1024 {
+            if meta.len() > MAX_CONFIG_BYTES as u64 {
                 return Err(format!(
-                    "Config file is too large ({} bytes, max 4194304).",
+                    "Config file is too large ({} bytes, max {MAX_CONFIG_BYTES}).",
                     meta.len()
                 ));
             }
@@ -1356,8 +1401,33 @@ pub fn validate_config_path(path: &Path, require_existing_parent: bool) -> Resul
     Ok(canonical)
 }
 
+/// Read a config file with a hard byte limit. Checks metadata first (fast
+/// reject of oversized files) and then reads at most `MAX_CONFIG_BYTES + 1`
+/// bytes so a file that grows during the read is also rejected.
+fn read_config_text(path: &Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > MAX_CONFIG_BYTES as u64 {
+            anyhow::bail!(
+                "Config file is too large ({} bytes, max {MAX_CONFIG_BYTES}).",
+                meta.len()
+            );
+        }
+    }
+    let mut limited = file.take(MAX_CONFIG_BYTES as u64 + 1);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > MAX_CONFIG_BYTES {
+        anyhow::bail!(
+            "Config file is too large (more than {MAX_CONFIG_BYTES} bytes, max {MAX_CONFIG_BYTES})."
+        );
+    }
+    String::from_utf8(buf).map_err(|e| anyhow::anyhow!("config is not valid UTF-8: {e}"))
+}
+
 pub fn load_config(path: &Path) -> anyhow::Result<AppConfig> {
-    let text = fs::read_to_string(path)?;
+    let text = read_config_text(path)?;
     let mut cfg = parse_config_str(&text, MAX_PROFILES_FILE)?;
     cfg.sanitize();
     let migrated = migrate_config(&mut cfg);
@@ -1369,17 +1439,24 @@ pub fn load_config(path: &Path) -> anyhow::Result<AppConfig> {
 
 /// Load a config without sanitizing it, for explicit validation/reporting.
 pub fn load_config_raw(path: &Path) -> anyhow::Result<AppConfig> {
-    let text = fs::read_to_string(path)?;
+    let text = read_config_text(path)?;
     parse_config_str(&text, MAX_PROFILES_FILE)
 }
 
 /// Validate the file as stored on disk (before load-time sanitization masks
 /// out-of-range or non-finite values). A missing file validates as empty.
 pub fn validate_config_file(path: &Path) -> anyhow::Result<Vec<String>> {
-    let text = match fs::read_to_string(path) {
+    let text = match read_config_text(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            if e.downcast_ref::<std::io::Error>()
+                .map(|io| io.kind() == std::io::ErrorKind::NotFound)
+                .unwrap_or(false)
+            {
+                return Ok(Vec::new());
+            }
+            return Err(e);
+        }
     };
     let cfg = parse_config_str(&text, MAX_PROFILES_FILE)?;
     Ok(validate_config(&cfg))
@@ -1420,6 +1497,12 @@ pub fn save_config(cfg: &AppConfig, path: &Path) -> anyhow::Result<()> {
     cleaned.version = effective_version(&cleaned);
     let mut text = serde_json::to_string_pretty(&cleaned)?;
     text.push('\n');
+    if text.len() > MAX_CONFIG_BYTES {
+        anyhow::bail!(
+            "Config is too large to save ({} bytes, max {MAX_CONFIG_BYTES}).",
+            text.len()
+        );
+    }
 
     // Preserve permission bits and ownership of an existing regular file.
     let mut mode: u32 = 0o600;

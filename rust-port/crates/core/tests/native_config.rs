@@ -25,6 +25,74 @@ fn tmp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn utf8_names_truncate_on_char_boundary() {
+    use rawaccel_core::config::{DeviceProfile, MAX_NAME_LEN};
+    let mut p = Profile::default();
+    // Three-byte UTF-8 code points; byte truncation at MAX_NAME_LEN would
+    // either panic on a non-boundary or cut the name far too short.
+    let long = "éğ漢".repeat(MAX_NAME_LEN);
+    let expected: String = long.chars().take(MAX_NAME_LEN).collect();
+    p.name = long;
+    p.sanitize();
+    assert_eq!(p.name.chars().count(), MAX_NAME_LEN);
+    assert!(p.name.is_char_boundary(p.name.len()));
+    assert_eq!(p.name, expected);
+
+    let mut dp = DeviceProfile::default();
+    dp.name = "ğ".repeat(MAX_NAME_LEN + 7);
+    dp.prof.name = "ş".repeat(MAX_NAME_LEN + 11);
+    dp.sanitize();
+    assert_eq!(dp.name.chars().count(), MAX_NAME_LEN);
+    assert_eq!(dp.prof.name.chars().count(), MAX_NAME_LEN);
+    assert!(std::str::from_utf8(dp.name.as_bytes()).is_ok());
+}
+
+#[test]
+fn config_size_limit_applies_to_all_load_and_validate_paths() {
+    use rawaccel_core::config::{
+        validate_config_file, validate_config_path, MAX_CONFIG_BYTES,
+    };
+    let dir = tmp_dir("size");
+    let big = dir.join("big.json");
+    fs::write(&big, vec![b' '; MAX_CONFIG_BYTES + 1]).unwrap();
+
+    let errors = [
+        load_config(&big).unwrap_err().to_string(),
+        load_config_raw(&big).unwrap_err().to_string(),
+        validate_config_file(&big).unwrap_err().to_string(),
+        validate_config_path(&big, false).unwrap_err(),
+    ];
+    for err in errors {
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(err.contains(&MAX_CONFIG_BYTES.to_string()), "missing limit: {err}");
+    }
+
+    let huge_text = " ".repeat(MAX_CONFIG_BYTES + 1);
+    for err in [
+        app_config_from_json(&huge_text).unwrap_err().to_string(),
+        validate_config_json(&huge_text).unwrap_err().to_string(),
+    ] {
+        assert!(err.contains("too large"), "unexpected error: {err}");
+    }
+
+    // A valid config exactly at the limit is still accepted everywhere.
+    let base = r#"{"active_profile":"p","profiles":[{"name":"p","prof":{"name":"p"}}]}"#;
+    let mut exact = String::with_capacity(MAX_CONFIG_BYTES);
+    exact.push_str(base);
+    exact.extend(std::iter::repeat_n(' ', MAX_CONFIG_BYTES - base.len()));
+    assert_eq!(exact.len(), MAX_CONFIG_BYTES);
+    let exact_path = dir.join("exact.json");
+    fs::write(&exact_path, &exact).unwrap();
+    assert!(load_config(&exact_path).is_ok());
+    assert!(load_config_raw(&exact_path).is_ok());
+    assert!(validate_config_file(&exact_path).is_ok());
+    assert!(validate_config_path(&exact_path, false).is_ok());
+    assert!(app_config_from_json(&exact).is_ok());
+    assert!(validate_config_json(&exact).is_ok());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn profile_output_dpi_sanitize_matches_linux_port() {
     let mut p = Profile::default();
     p.output_dpi = -500.0;

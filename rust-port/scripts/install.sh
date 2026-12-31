@@ -82,9 +82,11 @@ if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" ]] && id "$TARGET_USER" >/de
 fi
 
 $SUDO systemctl daemon-reload 2>/dev/null || true
-$SUDO systemctl enable rawaccel-rust.service >/dev/null 2>&1 || true
-if $SUDO systemctl try-restart rawaccel-rust.service 2>/dev/null; then
-    echo "Service (re)started."
+if $SUDO systemctl enable --now rawaccel-rust.service >/dev/null 2>&1; then
+    # enable --now starts a stopped service; try-restart also refreshes an
+    # already-running daemon with the newly installed binary.
+    $SUDO systemctl try-restart rawaccel-rust.service >/dev/null 2>&1 || true
+    echo "Service enabled and started."
 else
     echo "Start the service with: sudo systemctl enable --now rawaccel-rust.service"
 fi
