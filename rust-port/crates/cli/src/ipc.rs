@@ -27,8 +27,18 @@ pub fn socket_candidates() -> Vec<PathBuf> {
         push(PathBuf::from(rt).join("rawaccel.sock"));
     }
     push(PathBuf::from("/run/rawaccel.sock"));
-    push(PathBuf::from("/tmp/rawaccel-rust.sock"));
     out
+}
+
+fn connect_error(path: &std::path::Path, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "{}: {err} — 'input' grubu üyeliği için oturumu kapatıp açın (veya sudo kullanın)",
+            path.display()
+        )
+    } else {
+        format!("{}: {err}", path.display())
+    }
 }
 
 #[derive(Debug)]
@@ -59,6 +69,7 @@ fn connect_with_timeout(path: &std::path::Path, timeout: Duration) -> std::io::R
 
 pub fn send_raw(request: &[u8], timeout: Duration) -> Result<String, IpcError> {
     let mut last = String::from("no socket candidates");
+    let mut permission_denied: Option<String> = None;
     for p in socket_candidates() {
         match connect_with_timeout(&p, timeout) {
             Ok(mut stream) => {
@@ -85,10 +96,19 @@ pub fn send_raw(request: &[u8], timeout: Duration) -> Result<String, IpcError> {
                 }
                 return Ok(String::from_utf8_lossy(&out).into_owned());
             }
-            Err(e) => last = format!("{}: {e}", p.display()),
+            Err(e) => {
+                let msg = connect_error(&p, &e);
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    // Do not let a later stale/missing fallback (e.g. ECONNREFUSED
+                    // on a lower-priority path) hide the real permission error.
+                    permission_denied.get_or_insert(msg);
+                } else {
+                    last = msg;
+                }
+            }
         }
     }
-    Err(IpcError::Unreachable(last))
+    Err(IpcError::Unreachable(permission_denied.unwrap_or(last)))
 }
 
 pub fn query(cmd: &str) -> Result<String, IpcError> {

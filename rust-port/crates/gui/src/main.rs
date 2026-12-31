@@ -34,7 +34,6 @@ fn socket_candidates() -> Vec<std::path::PathBuf> {
         push(std::path::PathBuf::from(rt).join("rawaccel.sock"));
     }
     push(std::path::PathBuf::from("/run/rawaccel.sock"));
-    push(std::path::PathBuf::from("/tmp/rawaccel-rust.sock"));
     out
 }
 
@@ -59,6 +58,7 @@ fn safe_root_binary(path: &str) -> Result<(), String> {
 
 fn daemon_send_raw(request: &[u8], timeout: Duration) -> Result<String, String> {
     let mut last = String::from("no socket candidates");
+    let mut permission_denied: Option<String> = None;
     for p in socket_candidates() {
         match UnixStream::connect(&p) {
             Ok(mut stream) => {
@@ -83,10 +83,26 @@ fn daemon_send_raw(request: &[u8], timeout: Duration) -> Result<String, String> 
                 }
                 return Ok(String::from_utf8_lossy(&out).trim_end().to_string());
             }
-            Err(e) => last = format!("{}: {e}", p.display()),
+            Err(e) => {
+                let msg = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    format!(
+                        "{}: {e} — 'input' grubu üyeliği için oturumu kapatıp açın (veya sudo kullanın)",
+                        p.display()
+                    )
+                } else {
+                    format!("{}: {e}", p.display())
+                };
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    // Do not let a later stale/missing fallback hide the real
+                    // permission error on the primary socket.
+                    permission_denied.get_or_insert(msg);
+                } else {
+                    last = msg;
+                }
+            }
         }
     }
-    Err(format!("socket: {last}"))
+    Err(format!("socket: {}", permission_denied.unwrap_or(last)))
 }
 
 fn daemon_cmd_timeout(cmd: &str, timeout: Duration) -> Result<String, String> {

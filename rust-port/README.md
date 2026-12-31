@@ -57,8 +57,9 @@ yeniden giriş yapın** (socket `root:input 0660`'dır ve `SO_PEERCRED` denetimi
 ## IPC
 Varsayılan socket yolu sırası: `$RAWACCEL_SOCKET` →
 `$XDG_RUNTIME_DIR/rawaccel-rust.sock` → `/run/rawaccel-rust.sock`.
-CLI/GUI geçiş döneminde eski `/run/rawaccel.sock` ve
-`/tmp/rawaccel-rust.sock` yollarını da (yeni yollar bulunamazsa) dener.
+CLI/GUI geçiş döneminde eski `$XDG_RUNTIME_DIR/rawaccel.sock` ve
+`/run/rawaccel.sock` yollarını da (yeni yollar bulunamazsa) dener; `/tmp`
+altındaki dünya-yazılabilir yollar güvenlik nedeniyle kullanılmaz.
 Güvenlik: `flock` tek örnek kilidi, canlı socket/non-socket yolu reddi, stale
 socket temizliği, `umask 0177` + `root:input 0660` (grup yoksa `0600`),
 `SO_PEERCRED` + NSS `getgrouplist` doğrulaması, 2 sn I/O timeout, 10 sn toplam
