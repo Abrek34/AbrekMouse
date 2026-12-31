@@ -1,6 +1,10 @@
 # Rust Port Changelog
 
-## [1.2.12-rust] — 2026-12-31
+## [2.1.0-rust] — 2026-12-31 — Kararlı Sürüm
+
+İlk kararlı Rust portu sürümü. C++ portuyla aynı sistemde çakışmadan çalışır;
+mevcut `/etc/rawaccel/settings.json` dosyasına dokunmaz. Config/CLI sürüm
+damgası uyumluluk için `1.2.12-rust` olarak korunur.
 
 ### Eklendi
 - **Çoklu cihaz daemon'ı:** cihaz başına `DeviceState`, ayrı `Modifier`
@@ -9,15 +13,18 @@
   Cihaz kimliği `usb:VVVV:PPPP:serial` → `phys:` → stable by-id → yol
   sırasıyla; sysfs polling rate, resolution→DPI ve cihaza özel battery
   algılama port edildi.
-- **Güvenli IPC:** yeni socket yolu (`$RAWACCEL_SOCKET`,
-  `$XDG_RUNTIME_DIR/rawaccel.sock`, `/run/rawaccel.sock`), `flock` tek örnek
-  kilidi, non-socket/canlı socket reddi, stale socket temizliği,
-  `root:input 0660`/`0600`, `SO_PEERCRED` + NSS grup doğrulaması, timeout'lar,
-  boyut sınırları ve 16 istemci limiti.
+- **Güvenli IPC:** socket sırası `$RAWACCEL_SOCKET` →
+  `$XDG_RUNTIME_DIR/rawaccel-rust.sock` → `/run/rawaccel-rust.sock`;
+  `flock` tek örnek kilidi, non-socket/canlı socket reddi, stale socket
+  temizliği, `root:input 0660`/`0600`, `SO_PEERCRED` + NSS grup doğrulaması,
+  timeout'lar, boyut sınırları ve 16 istemci limiti. Dünya-yazılabilir `/tmp`
+  socket yolları kullanılmaz; CLI/GUI eski `/run/rawaccel.sock` yolunu yalnızca
+  geçiş fallback'i olarak dener.
 - **Yeni IPC komutları:** `status`, `latency`, `set_active_app`,
   `set_active_profile`, `set_config`; legacy yanıtlar korunarak.
 - **Hotplug:** `/dev/input` inotify + periyodik self-heal rescan, deny
-  backoff, aynı `device_id` için çift grab engeli.
+  backoff, aynı `device_id` için çift grab engeli; boş `device_id` için
+  yanlış deny kaydı oluşturulmaz.
 - **`match_app` canlı uygulama:** `set_active_app` + 200 ms debounce
   (C++ `kActiveAppDebounceNs`); C++ `find_profile` öncelik sırası
   (`device_id` → catch-all → `active_profile` → ilk uygun) ve uygun profil
@@ -31,23 +38,50 @@
   profil başına tam bir kez çalıştırır.
 - **Logitech HID++ genişletmesi:** LOD, firmware/meta veri, receiver pairing
   (Bolt LE WPID little-endian), device-index hedefleme, battery ve
-  pairing/feature parser'ları; CLI/GUI komutları.
+  pairing/feature parser'ları; CLI/GUI komutları. Yalnız `/dev/hidrawN`
+  kabul edilir (`O_NOFOLLOW|O_CLOEXEC`, karakter aygıtı ve vendor `046d`
+  doğrulaması); keyfi dosya yolu ve `_any` fallback yoktur.
 - **GUI:** JSON `status` tabanlı canlı cihaz/telemetri/gecikme paneli,
   `match_app` ve cihaz seçici, tüm presetler, config import/export, LOD,
-  KDE çift ivme tespiti + Flat düzeltmesi, ve shell interpolasyonu olmayan
+  KDE çift ivme tespiti + Flat düzeltmesi, shell interpolasyonu olmayan
   güvenli `pkexec` config/servis kurulumu (özel 0700 temp dizin, `set_config`
   push, mtime stale-write guard, validation ile kayıt engeli).
-- **Servis/kurulum:** C++ referansıyla eşleşen sertleştirilmiş systemd unit,
-  libinput quirk (`50-rawaccel.quirks`), sıkılaştırılmış udev kuralları,
-  `uinput` modules-load, `input` grubu ekleme ve udev/systemd reload yapan
-  `install.sh`.
+- **`-rust` adlandırması:** binary'ler `/usr/bin/rawaccel-{daemon,cli,gui,installer}-rust`;
+  servis `rawaccel-rust.service`; udev `99-rawaccel-rust.rules`; libinput
+  quirk `50-rawaccel-rust.quirks`; masaüstü kısayolu `rawaccel-rust.desktop`;
+  `modules-load.d/rawaccel-rust.conf`. C++ portunun dosyaları etkilenmez.
+- **CI:** Rust job'u eklendi (`cargo test --workspace`, workspace + GUI
+  `clippy -D warnings`, release build/check).
 
 ### Düzeltildi
+- Accel matematiği: Jump, Synchronous ve Lookup düzeltmeleri; C++ referanslı
+  gain parity testleri (`parity_gain`).
+- HID++ kısa/uzun paket wire formatı ve 2.0 (`0xFF`) / 1.0 (`0x8F`) hata
+  çerçeveleri düzeltildi; onboard mod geçici kapatılıp fn `0x10` param `0x01`
+  ile geri yükleniyor.
+- GUI: `load_error` varken kayıt/uygulama engellendi; import `load_error`'ı
+  temizlemiyor; `cap.x`/`cap.y` ayrıldı; Y ekseni `gain`/`decay_rate`/`gamma`/
+  `motivity`/`smooth`/`sync_speed` değerlerini X'ten kopyalamıyor; `limit` ile
+  `cap.y` karışması giderildi; kayıt/uygulama arka planda; root servis kurulumu
+  güvenli binary doğrulamasıyla yapılıyor.
 - Config kaydı atomik/fsync'li, symlink güvenli, owner/izin korumalı ve
   eşzamanlı yazımlara dayanıklı hale getirildi.
 - Native C++ config dönüşümü ve `output_dpi=0` sentinel davranışı eklendi.
 - Sinyal işleme async-signal-safe hale getirildi (atomic flag + epoll döngüsü).
 - Profil değişiminde smoother durumu `Modifier::reconfigure` ile korunur;
   raw passthrough'a geçişte telemetri/gecikme/ölçülen polling sıfırlanır.
-- Testler: CLI import/set-param/export testleri, daemon durum/profil seçimi/
-  latency testleri, native config ve config validation testleri eklendi.
+- Eski `/tmp/rawaccel-rust.sock` fallback'i kaldırıldı; izin hataları artık
+  `input` grubu oturum ipucuyla açık raporlanır.
+- Testler: CLI import/set-param/export, daemon durum/profil seçimi/latency,
+  native config, config validation, HID++ hata çerçevesi/roundtrip ve GUI
+  parity testleri eklendi.
+
+### Doğrulama
+- `cargo test --workspace` geçti (parity gain 4/4, daemon 8/8 dahil).
+- Workspace ve GUI `cargo clippy --all-targets -- -D warnings` uyarısız.
+- Release build (core/CLI/daemon) ve GUI release build geçti.
+- Gerçek Logitech PRO X 2 HID++ testi: %83 batarya, 800 DPI, `medium` LOD,
+  1000 Hz, firmware BL1 113.5.41; DPI/rate/LOD yazma ve geri okuma doğrulandı.
+- 3 fiziksel cihaz grab + sentetik uinput mouse ile uçtan uca 1:1 akış,
+  tekerlek/tık ve hotplug attach/detach doğrulandı.
+- `/etc/rawaccel/settings.json` SHA-256 korunarak yüklendi.
