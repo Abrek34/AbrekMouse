@@ -1,12 +1,71 @@
 [Unit]
 Description=RawAccel Rust Mouse Daemon
-After=multi-user.target
+Documentation=https://github.com/Abrek34/AbrekMouse
+After=systemd-udevd.service systemd-modules-load.service
+StartLimitIntervalSec=60
+StartLimitBurst=10
 
 [Service]
 Type=simple
+# Load the uinput module before the daemon opens /dev/uinput.  The primary
+# path is the modules-load.d drop-in written by install.sh; this line is a
+# failure-tolerant fallback ('-' prefix) because ProtectKernelModules=true
+# blocks modprobe once the sandbox is active.
+ExecStartPre=-/bin/sh -c 'test -e /dev/uinput || /sbin/modprobe uinput 2>/dev/null'
 ExecStart=/usr/bin/rawaccel-daemon /etc/rawaccel/settings.json
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-RestartSec=1
+RestartSec=3
+
+# ── Sandboxing (mirrors the C++ reference unit) ─────────────────────────────
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+NoNewPrivileges=true
+RemoveIPC=true
+ProtectHostname=true
+SystemCallArchitectures=native
+UMask=0077
+
+# Config is persisted atomically by IPC set_config (temp file + rename in the
+# same directory); /run holds the IPC socket and its .lock file.
+ReadWritePaths=/etc/rawaccel /run
+
+# Capability bounding set: only what the daemon actually exercises.
+#   CAP_CHOWN        : chown(IPC socket) to root:input
+#   CAP_DAC_OVERRIDE : open /dev/uinput and /dev/input/event* as root
+#   CAP_FOWNER       : chmod the IPC socket regardless of effective uid
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+AmbientCapabilities=
+
+# AF_UNIX-only: the IPC socket is a local file, hotplug uses inotify (not
+# netlink), and no IP traffic is ever needed.  PrivateNetwork=true is
+# deliberately NOT used: an AF_UNIX socket bound in a private netns would be
+# unreachable from the host session.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+
+# Input access: root + input group; /dev/input/event* is opened directly.
+SupplementaryGroups=input
+
+# Elevate scheduling priority to keep input jitter low under load.
+Nice=-10
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rawaccel
 
 [Install]
 WantedBy=multi-user.target

@@ -1,5 +1,9 @@
 #![allow(dead_code)]
-use rawaccel_core::logitech::{logitech_receiver_max_paired_devices, HidppFeature};
+use rawaccel_core::logitech::{
+    logitech_receiver_max_paired_devices, parse_feature_metadata, parse_firmware_record,
+    parse_receiver_pairing, HidppFeature, HidppFeatureMetadata, HidppFirmwareRecord,
+    HidppLiftOffDistance, HidppPairingSlot,
+};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -22,6 +26,7 @@ pub struct HidppTransport {
     path: String,
     next_sw_id: u8,
     feature_cache: HashMap<(u8, u16), u8>,
+    metadata_cache: HashMap<u8, Vec<HidppFeatureMetadata>>,
 }
 
 impl HidppTransport {
@@ -33,6 +38,7 @@ impl HidppTransport {
             path: path_str,
             next_sw_id: 1,
             feature_cache: HashMap::new(),
+            metadata_cache: HashMap::new(),
         })
     }
 
@@ -302,6 +308,580 @@ impl HidppTransport {
         }
         Ok(None)
     }
+
+    /// HID++ 1.0 register read (0x81RR / long receiver info 0x83B5).
+    pub fn read_register_at(
+        &mut self,
+        target: u8,
+        register_id: u16,
+        params: &[u8],
+        timeout: Duration,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        if register_id > 0x02FF || params.len() > 3 {
+            return Ok(None);
+        }
+        let request_id = 0x8100u16 | register_id;
+        let mut req = [0u8; 7];
+        req[0] = REPORT_ID_SHORT;
+        req[1] = target;
+        req[2] = (request_id >> 8) as u8;
+        req[3] = (request_id & 0xFF) as u8;
+        for (i, b) in params.iter().enumerate() {
+            req[4 + i] = *b;
+        }
+        match self.write_report(&req) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remain) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            let mut buf = [0u8; 64];
+            let n = match self.read_report_timeout(&mut buf, remain) {
+                Ok(n) => n,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            if n != 7 && n != 20 {
+                continue;
+            }
+            if buf[0] != REPORT_ID_SHORT && buf[0] != REPORT_ID_LONG {
+                continue;
+            }
+            if buf[2] == 0xFF || buf[2] == 0x8F {
+                if buf[1] == target {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if buf[1] != target || buf[2] != req[2] || buf[3] != req[3] {
+                continue;
+            }
+            if (request_id & 0x00FF) == 0x00B5 && !params.is_empty() {
+                if n < 5 || buf[4] != params[0] {
+                    continue;
+                }
+            }
+            return Ok(Some(buf[4..n].to_vec()));
+        }
+    }
+
+    /// Enumerate HID++ 2.0 features through FEATURE_SET, caching both the
+    /// metadata list and the feature index map.  Bound: 2 s / 256 entries /
+    /// 3 consecutive timeouts, matching the C++ reference.
+    pub fn get_feature_metadata(
+        &mut self,
+        target: u8,
+    ) -> std::io::Result<Vec<HidppFeatureMetadata>> {
+        if let Some(cached) = self.metadata_cache.get(&target) {
+            return Ok(cached.clone());
+        }
+        let mut features = Vec::new();
+        let root = self.request_feature(target, 0x00, 0x00, &[0x00, 0x01, 0x00], ms(900))?;
+        let Some(root) = root else {
+            return Ok(features);
+        };
+        let Some(&fs_idx) = root.first() else {
+            return Ok(features);
+        };
+        if fs_idx == 0 {
+            return Ok(features);
+        }
+        self.feature_cache.insert((target, FEATURE_SET_ID), fs_idx);
+        let Some(count_rsp) = self.request_feature(target, fs_idx, 0x00, &[0, 0, 0], ms(900))? else {
+            return Ok(features);
+        };
+        let Some(&raw_count) = count_rsp.first() else {
+            return Ok(features);
+        };
+        let count = ((raw_count as usize) + 1).min(256);
+        features.push(HidppFeatureMetadata {
+            feature_id: 0x0000,
+            index: 0,
+            flags: 0,
+            version: 0,
+        });
+        features.push(HidppFeatureMetadata {
+            feature_id: FEATURE_SET_ID,
+            index: fs_idx,
+            flags: 0,
+            version: 0,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut consecutive_timeouts = 0u32;
+        for i in 1..count {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if i as u8 == fs_idx {
+                continue;
+            }
+            let rsp = self.request_feature(target, fs_idx, 0x01, &[i as u8], ms(900))?;
+            let meta = rsp.and_then(|p| parse_feature_metadata(i as u8, &p));
+            match meta {
+                Some(m) => {
+                    consecutive_timeouts = 0;
+                    self.feature_cache.insert((target, m.feature_id), m.index);
+                    features.push(m);
+                }
+                None => {
+                    consecutive_timeouts += 1;
+                    if consecutive_timeouts >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        self.metadata_cache.insert(target, features.clone());
+        Ok(features)
+    }
+
+    fn feature_index_from_metadata(&mut self, target: u8, feature_id: u16) -> std::io::Result<Option<u8>> {
+        if let Some(&idx) = self.feature_cache.get(&(target, feature_id)) {
+            return Ok(Some(idx));
+        }
+        let features = self.get_feature_metadata(target)?;
+        if let Some(m) = features.iter().find(|m| m.feature_id == feature_id) {
+            self.feature_cache.insert((target, m.feature_id), m.index);
+            return Ok(Some(m.index));
+        }
+        Ok(None)
+    }
+
+    /// Read DEVICE_NAME / DEVICE_FRIENDLY_NAME / DEVICE_FW_VERSION and
+    /// DEVICE_UNIT_ID metadata.  Mirrors the C++ `get_device_info()`.
+    pub fn get_device_info(
+        &mut self,
+        target: u8,
+    ) -> std::io::Result<Option<HidppDeviceInfo>> {
+        let features = self.get_feature_metadata(target)?;
+        let has = |fid: u16| features.iter().any(|f| f.feature_id == fid);
+        if !has(0x0003) && !has(0x0005) {
+            return Ok(None);
+        }
+        let mut info = HidppDeviceInfo {
+            protocol_version: 2,
+            target,
+            ..Default::default()
+        };
+
+        if has(0x0005) {
+            if let Some(fi) = self.feature_index_from_metadata(target, 0x0005)? {
+                if let Some(len_rsp) = self.request_feature(target, fi, 0x00, &[], ms(500))? {
+                    if let Some(&raw_len) = len_rsp.first() {
+                        let length = (raw_len as usize).min(255);
+                        let mut name = String::new();
+                        let mut offset = 0usize;
+                        while offset < length {
+                            let chunk = self.request_feature(
+                                target,
+                                fi,
+                                0x01,
+                                &[offset as u8],
+                                ms(500),
+                            )?;
+                            let Some(chunk) = chunk else { break };
+                            let want = (length - offset).min(16).min(chunk.len());
+                            if want == 0 {
+                                break;
+                            }
+                            name.push_str(&String::from_utf8_lossy(&chunk[..want]));
+                            offset += want.max(1);
+                            if chunk.len() < 16 {
+                                // Some devices return the whole tail in one
+                                // reply; stop rather than spinning on the
+                                // same short chunk.
+                                if offset >= length {
+                                    break;
+                                }
+                            }
+                        }
+                        info.name = name;
+                    }
+                }
+                if let Some(kind) = self.request_feature(target, fi, 0x02, &[], ms(500))? {
+                    if let Some(&k) = kind.first() {
+                        info.device_kind = k;
+                    }
+                }
+            }
+        }
+
+        if has(0x0007) {
+            if let Some(fi) = self.feature_index_from_metadata(target, 0x0007)? {
+                if let Some(len_rsp) = self.request_feature(target, fi, 0x00, &[], ms(500))? {
+                    if let Some(&raw_len) = len_rsp.first() {
+                        let length = (raw_len as usize).min(255);
+                        let mut name = Vec::with_capacity(length);
+                        let mut offset = 0usize;
+                        while offset < length {
+                            let chunk = self.request_feature(
+                                target,
+                                fi,
+                                0x01,
+                                &[offset as u8],
+                                ms(500),
+                            )?;
+                            let Some(chunk) = chunk else { break };
+                            if chunk.len() < 2 {
+                                break;
+                            }
+                            let want = (length - offset).min(16).min(chunk.len() - 1);
+                            name.extend_from_slice(&chunk[1..1 + want]);
+                            offset += want;
+                        }
+                        if name.len() == length {
+                            info.friendly_name =
+                                String::from_utf8_lossy(&name).into_owned();
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut header_record_count: u8 = 0;
+        if has(0x0003) {
+            if let Some(fi) = self.feature_index_from_metadata(target, 0x0003)? {
+                if let Some(count) = self.request_feature(target, fi, 0x00, &[], ms(700))? {
+                    if let Some(&n) = count.first() {
+                        header_record_count = n.min(8);
+                    }
+                    if count.len() >= 13 {
+                        info.unit_id = hex_upper(&count[1..5]);
+                        info.transport_flags = count[6];
+                        info.model_id = hex_upper(&count[7..13]);
+                        let mut off = 0usize;
+                        let mut take_id = |bit: u8| -> String {
+                            if (info.transport_flags & bit) == 0
+                                || off + 2 > info.model_id.len()
+                            {
+                                return String::new();
+                            }
+                            let id = info.model_id[off..off + 2].to_string();
+                            off += 2;
+                            id
+                        };
+                        info.bluetooth_id = take_id(0x01);
+                        info.bluetooth_le_id = take_id(0x02);
+                        info.wireless_pid = take_id(0x04);
+                        info.usb_id = take_id(0x08);
+                        if info.serial.is_empty() {
+                            info.serial = info.unit_id.clone();
+                        }
+                    }
+                    let mut timeouts = 0u32;
+                    for index in 0..header_record_count {
+                        let reply =
+                            self.request_feature(target, fi, 0x01, &[index], ms(700))?;
+                        let Some(record) = reply else {
+                            timeouts += 1;
+                            if timeouts >= 3 {
+                                break;
+                            }
+                            continue;
+                        };
+                        timeouts = 0;
+                        if let Some(rec) = parse_firmware_record(&record) {
+                            if info.firmware_name.is_empty()
+                                && (rec.level == 0 || rec.level == 1)
+                            {
+                                info.firmware_name = rec.name.clone();
+                                info.firmware_major = rec.major;
+                                info.firmware_minor = rec.minor;
+                                info.firmware_build = rec.build;
+                                info.firmware_version =
+                                    ((rec.major as u32) << 24)
+                                        | ((rec.minor as u32) << 16)
+                                        | (rec.build as u32);
+                            }
+                            info.firmware_records.push(rec);
+                        }
+                    }
+                }
+            }
+        }
+
+        if has(0x0004) {
+            if let Some(fi) = self.feature_index_from_metadata(target, 0x0004)? {
+                if let Some(unit) = self.request_feature(target, fi, 0x00, &[], ms(500))? {
+                    if unit.len() >= 4 {
+                        info.unit_id = hex_upper(&unit[..4]);
+                    }
+                }
+            }
+        }
+        if info.serial.is_empty() {
+            info.serial = info.unit_id.clone();
+        }
+        Ok(Some(info))
+    }
+
+    /// Extended / legacy DPI info, including capability-gated lift-off distance.
+    pub fn get_dpi_info(
+        &mut self,
+        target: u8,
+        include_dpi_levels: bool,
+    ) -> std::io::Result<Option<HidppDpiInfo>> {
+        if let Some(fi) = self.feature_index_from_metadata(target, 0x2202)? {
+            if let Some(caps) = self.request_feature(target, fi, 0x01, &[0, 0, 0], ms(700))? {
+                if caps.len() >= 3 {
+                    let mut info = HidppDpiInfo {
+                        extended: true,
+                        supports_y: (caps[2] & 0x01) != 0,
+                        supports_lift_off_distance: (caps[2] & 0x02) != 0,
+                        ..Default::default()
+                    };
+                    let mut query_ok = false;
+                    if let Some(cur) = self.request_feature(target, fi, 0x05, &[0, 0, 0], ms(700))? {
+                        if cur.len() >= 5 {
+                            query_ok = true;
+                            let cur_x = u16::from_be_bytes([cur[1], cur[2]]);
+                            let def_x = u16::from_be_bytes([cur[3], cur[4]]);
+                            info.dpi_default = def_x;
+                            info.dpi_current = if cur_x != 0 { cur_x } else { def_x };
+                            if info.supports_y && cur.len() >= 9 {
+                                let cur_y = u16::from_be_bytes([cur[5], cur[6]]);
+                                let def_y = u16::from_be_bytes([cur[7], cur[8]]);
+                                info.dpi_current_y = if cur_y != 0 { cur_y } else { def_y };
+                            }
+                            if info.supports_lift_off_distance && cur.len() >= 10 {
+                                info.lift_off_distance = cur[9];
+                            }
+                        }
+                    }
+                    if query_ok {
+                        if include_dpi_levels {
+                            info.dpi_levels = read_ext_dpi_levels(self, target, fi)?;
+                            if let (Some(&min), Some(&max)) =
+                                (info.dpi_levels.first(), info.dpi_levels.last())
+                            {
+                                info.dpi_min = min;
+                                info.dpi_max = max;
+                            }
+                        }
+                        return Ok(Some(info));
+                    }
+                }
+            }
+        }
+        if let Some(fi) = self.feature_index_from_metadata(target, 0x2201)? {
+            if let Some(cur) = self.request_feature(target, fi, 0x02, &[0, 0, 0], ms(700))? {
+                if cur.len() >= 5 {
+                    let mut info = HidppDpiInfo::default();
+                    let cur_dpi = u16::from_be_bytes([cur[1], cur[2]]);
+                    info.dpi_default = u16::from_be_bytes([cur[3], cur[4]]);
+                    info.dpi_current = if cur_dpi != 0 { cur_dpi } else { info.dpi_default };
+                    if include_dpi_levels {
+                        info.dpi_levels = read_legacy_dpi_levels(self, target, fi)?;
+                        if let (Some(&min), Some(&max)) =
+                            (info.dpi_levels.first(), info.dpi_levels.last())
+                        {
+                            info.dpi_min = min;
+                            info.dpi_max = max;
+                        }
+                    }
+                    return Ok(Some(info));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn get_lift_off_distance(
+        &mut self,
+        target: u8,
+    ) -> std::io::Result<Option<HidppLiftOffDistance>> {
+        let Some(info) = self.get_dpi_info(target, false)? else {
+            return Ok(None);
+        };
+        if !info.supports_lift_off_distance {
+            return Ok(None);
+        }
+        Ok(HidppLiftOffDistance::from_code(info.lift_off_distance))
+    }
+
+    pub fn set_lift_off_distance(
+        &mut self,
+        distance: HidppLiftOffDistance,
+        target: u8,
+    ) -> std::io::Result<bool> {
+        let Some(info) = self.get_dpi_info(target, false)? else {
+            return Ok(false);
+        };
+        if !info.extended || !info.supports_lift_off_distance {
+            return Ok(false);
+        }
+        let Some(fi) = self.feature_index_from_metadata(target, 0x2202)? else {
+            return Ok(false);
+        };
+        let x = info.dpi_current;
+        let y = if info.supports_y && info.dpi_current_y != 0 {
+            info.dpi_current_y
+        } else {
+            x
+        };
+        let params = [
+            0u8,
+            (x >> 8) as u8,
+            (x & 0xFF) as u8,
+            (y >> 8) as u8,
+            (y & 0xFF) as u8,
+            distance as u8,
+        ];
+        disable_onboard_profiles(self, target)?;
+        Ok(self.request_feature(target, fi, 0x06, &params, ms(700))?.is_some())
+    }
+
+    /// Read receiver pairing slots (HID++ 1.0 register 0x02B5), read-only.
+    pub fn get_pairing_info(&mut self) -> std::io::Result<Vec<HidppPairingSlot>> {
+        let mut slots = Vec::new();
+        let Some(info) = hidraw_devinfo(self.fd()) else {
+            return Ok(slots);
+        };
+        let product = info.product as u16;
+        let bolt = product == 0xc548;
+        let mut count: u8 = match product {
+            0xc517 => 4,
+            0xc52b | 0xc532 | 0xc548 => 6,
+            0xc534 | 0xc537 => 2,
+            0xc518 | 0xc51a | 0xc51b | 0xc521 | 0xc525 | 0xc526 | 0xc52e
+            | 0xc52f | 0xc531 | 0xc535 | 0xc539 | 0xc53a | 0xc53d | 0xc53f
+            | 0xc541 | 0xc545 | 0xc547 | 0xc54d => 1,
+            _ => 0,
+        };
+        if count == 0 {
+            return Ok(slots);
+        }
+        if !bolt {
+            if let Some(info) = self.read_register_at(0xFF, 0x02B5, &[0x03], ms(900))? {
+                if info.len() >= 7 && (1..=6).contains(&info[6]) {
+                    count = info[6];
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut timeouts = 0u32;
+        for slot in 1..=count {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let subreg = if bolt { 0x50 + slot } else { 0x20 + slot - 1 };
+            let payload = self.read_register_at(0xFF, 0x02B5, &[subreg], ms(900))?;
+            let Some(payload) = payload else {
+                timeouts += 1;
+                if timeouts >= 3 {
+                    break;
+                }
+                continue;
+            };
+            timeouts = 0;
+            let Some(mut parsed) = parse_receiver_pairing(&payload, slot, bolt) else {
+                continue;
+            };
+            if !bolt && parsed.occupied {
+                let name_sub = 0x40 + slot - 1;
+                if let Some(np) = self.read_register_at(0xFF, 0x02B5, &[name_sub], ms(900))? {
+                    if np.len() >= 2 {
+                        let len = (np[1] as usize).min(np.len() - 2);
+                        let raw = &np[2..2 + len];
+                        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                        parsed.name = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+                    }
+                }
+                let serial_sub = 0x30 + slot - 1;
+                if let Some(sp) = self.read_register_at(0xFF, 0x02B5, &[serial_sub], ms(900))? {
+                    if sp.len() >= 5 {
+                        parsed.serial = hex_upper(&sp[1..5]);
+                    }
+                }
+            }
+            slots.push(parsed);
+        }
+        Ok(slots)
+    }
+
+    /// True when this hidraw node is a receiver product with slot registers.
+    pub fn is_receiver_node(&self) -> bool {
+        hidraw_devinfo(self.fd())
+            .map(|i| logitech_receiver_max_paired_devices(i.product as u16) > 0)
+            .unwrap_or(false)
+    }
+}
+
+fn hex_upper(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02X}");
+    }
+    s
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HidppDeviceInfo {
+    pub protocol_version: u8,
+    pub target: u8,
+    pub pid: u16,
+    pub name: String,
+    pub friendly_name: String,
+    pub serial: String,
+    pub firmware_version: u32,
+    pub firmware_name: String,
+    pub unit_id: String,
+    pub model_id: String,
+    pub firmware_major: u8,
+    pub firmware_minor: u8,
+    pub firmware_build: u16,
+    pub transport_flags: u8,
+    pub device_kind: u8,
+    pub bluetooth_id: String,
+    pub bluetooth_le_id: String,
+    pub wireless_pid: String,
+    pub usb_id: String,
+    pub firmware_records: Vec<HidppFirmwareRecord>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HidppDpiInfo {
+    pub dpi_min: u16,
+    pub dpi_max: u16,
+    pub dpi_default: u16,
+    pub dpi_current: u16,
+    pub dpi_current_y: u16,
+    pub dpi_levels: Vec<u16>,
+    pub extended: bool,
+    pub supports_y: bool,
+    pub supports_lift_off_distance: bool,
+    pub lift_off_distance: u8,
 }
 
 #[repr(C)]
@@ -372,11 +952,32 @@ pub struct HidppDeviceStatus {
     pub vendor: u16,
     pub product: u16,
     pub device_index: u8,
+    pub connected: bool,
+    pub protocol_version: u8,
+    pub name: String,
+    pub friendly_name: String,
+    pub serial: String,
+    pub unit_id: String,
+    pub model_id: String,
+    pub firmware_version: u32,
+    pub firmware_name: String,
+    pub firmware_major: u8,
+    pub firmware_minor: u8,
+    pub firmware_build: u16,
+    pub transport_flags: u8,
+    pub device_kind: u8,
+    pub firmware_records: Vec<HidppFirmwareRecord>,
+    pub features: Vec<HidppFeatureMetadata>,
     pub dpi_list: Vec<u16>,
     pub dpi: Option<u16>,
+    pub dpi_min: u16,
+    pub dpi_max: u16,
+    pub supports_lift_off_distance: bool,
+    pub lift_off_distance: Option<u8>,
     pub report_rate_ms: Option<u16>,
     pub report_rate_hz: Option<u32>,
     pub report_rate_supported_hz: Vec<u32>,
+    pub pairing_slots: Vec<HidppPairingSlot>,
 }
 
 fn open_with_info(path: &str) -> std::io::Result<(HidppTransport, HidrawDevInfo)> {
@@ -610,6 +1211,16 @@ fn disable_onboard_profiles(t: &mut HidppTransport, idx: u8) -> std::io::Result<
     Ok(())
 }
 
+/// Read receiver pairing slots for a receiver hidraw node.  Returns an empty
+/// list for non-receiver nodes.
+pub fn query_receiver_slots(path: &str) -> std::io::Result<Vec<HidppPairingSlot>> {
+    let mut t = HidppTransport::open(path)?;
+    if !t.is_receiver_node() {
+        return Ok(Vec::new());
+    }
+    t.get_pairing_info()
+}
+
 pub fn query_basic_status(path: &str) -> std::io::Result<HidppDeviceStatus> {
     let (mut t, info) = open_with_info(path)?;
     let mut st = HidppDeviceStatus {
@@ -622,19 +1233,40 @@ pub fn query_basic_status(path: &str) -> std::io::Result<HidppDeviceStatus> {
         return Ok(st);
     };
     st.device_index = idx;
+    st.connected = true;
+    st.protocol_version = 2;
 
-    if let Some(fi) = t.resolve_feature(idx, HidppFeature::ExtendedAdjustableDpi, ms(450))? {
-        st.dpi = read_ext_dpi_current(&mut t, idx, fi)?;
-        if st.dpi.is_some() {
-            st.dpi_list = read_ext_dpi_levels(&mut t, idx, fi)?;
+    if let Ok(features) = t.get_feature_metadata(idx) {
+        st.features = features;
+    }
+    if let Ok(Some(di)) = t.get_device_info(idx) {
+        st.name = di.name;
+        st.friendly_name = di.friendly_name;
+        st.serial = di.serial;
+        st.unit_id = di.unit_id;
+        st.model_id = di.model_id;
+        st.firmware_version = di.firmware_version;
+        st.firmware_name = di.firmware_name;
+        st.firmware_major = di.firmware_major;
+        st.firmware_minor = di.firmware_minor;
+        st.firmware_build = di.firmware_build;
+        st.transport_flags = di.transport_flags;
+        st.device_kind = di.device_kind;
+        st.firmware_records = di.firmware_records;
+    }
+    if let Ok(Some(dpi)) = t.get_dpi_info(idx, true) {
+        st.dpi = if dpi.dpi_current > 0 { Some(dpi.dpi_current) } else { None };
+        st.dpi_list = dpi.dpi_levels;
+        st.dpi_min = dpi.dpi_min;
+        st.dpi_max = dpi.dpi_max;
+        st.supports_lift_off_distance = dpi.supports_lift_off_distance;
+        if dpi.supports_lift_off_distance && (1..=3).contains(&dpi.lift_off_distance) {
+            st.lift_off_distance = Some(dpi.lift_off_distance);
         }
     }
-    if st.dpi.is_none() {
-        if let Some(fi) = t.resolve_feature(idx, HidppFeature::AdjustableDpi, ms(450))? {
-            st.dpi = read_legacy_dpi_current(&mut t, idx, fi)?;
-            if st.dpi.is_some() {
-                st.dpi_list = read_legacy_dpi_levels(&mut t, idx, fi)?;
-            }
+    if t.is_receiver_node() {
+        if let Ok(slots) = t.get_pairing_info() {
+            st.pairing_slots = slots;
         }
     }
 
@@ -669,12 +1301,20 @@ pub fn query_basic_status(path: &str) -> std::io::Result<HidppDeviceStatus> {
 }
 
 pub fn set_dpi(path: &str, dpi: u16) -> std::io::Result<bool> {
+    set_dpi_at(path, dpi, None)
+}
+
+pub fn set_dpi_at(path: &str, dpi: u16, target: Option<u8>) -> std::io::Result<bool> {
     if dpi == 0 {
         return Ok(false);
     }
     let (mut t, info) = open_with_info(path)?;
-    let Some(idx) = t.find_active_device(info.product as u16)? else {
-        return Ok(false);
+    let idx = match target {
+        Some(i) => i,
+        None => match t.find_active_device(info.product as u16)? {
+            Some(i) => i,
+            None => return Ok(false),
+        },
     };
     disable_onboard_profiles(&mut t, idx)?;
 
@@ -721,10 +1361,14 @@ pub fn set_dpi(path: &str, dpi: u16) -> std::io::Result<bool> {
     Ok(false)
 }
 
-fn set_report_rate_hz_path(path: &str, hz: u32) -> std::io::Result<bool> {
+fn set_report_rate_hz_path(path: &str, hz: u32, target: Option<u8>) -> std::io::Result<bool> {
     let (mut t, info) = open_with_info(path)?;
-    let Some(idx) = t.find_active_device(info.product as u16)? else {
-        return Ok(false);
+    let idx = match target {
+        Some(i) => i,
+        None => match t.find_active_device(info.product as u16)? {
+            Some(i) => i,
+            None => return Ok(false),
+        },
     };
     disable_onboard_profiles(&mut t, idx)?;
 
@@ -765,12 +1409,44 @@ fn set_report_rate_hz_path(path: &str, hz: u32) -> std::io::Result<bool> {
     Ok(false)
 }
 
-pub fn set_report_rate_hz_any(path: &str, hz: u32) -> std::io::Result<bool> {
-    if matches!(set_report_rate_hz_path(path, hz), Ok(true)) {
+fn set_lift_off_distance_path(
+    path: &str,
+    distance: HidppLiftOffDistance,
+    target: Option<u8>,
+) -> std::io::Result<bool> {
+    let (mut t, info) = open_with_info(path)?;
+    let idx = match target {
+        Some(i) => i,
+        None => match t.find_active_device(info.product as u16)? {
+            Some(i) => i,
+            None => return Ok(false),
+        },
+    };
+    t.set_lift_off_distance(distance, idx)
+}
+
+pub fn set_lift_off_distance_any(
+    path: &str,
+    distance: HidppLiftOffDistance,
+    target: Option<u8>,
+) -> std::io::Result<bool> {
+    if matches!(set_lift_off_distance_path(path, distance, target), Ok(true)) {
         return Ok(true);
     }
     for p in alternate_logitech_paths(path) {
-        if matches!(set_report_rate_hz_path(&p, hz), Ok(true)) {
+        if matches!(set_lift_off_distance_path(&p, distance, target), Ok(true)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn set_report_rate_hz_any(path: &str, hz: u32, target: Option<u8>) -> std::io::Result<bool> {
+    if matches!(set_report_rate_hz_path(path, hz, target), Ok(true)) {
+        return Ok(true);
+    }
+    for p in alternate_logitech_paths(path) {
+        if matches!(set_report_rate_hz_path(&p, hz, target), Ok(true)) {
             return Ok(true);
         }
     }
@@ -778,13 +1454,21 @@ pub fn set_report_rate_hz_any(path: &str, hz: u32) -> std::io::Result<bool> {
 }
 
 pub fn set_report_rate_ms(path: &str, ms_target: u8) -> std::io::Result<bool> {
+    set_report_rate_ms_at(path, ms_target, None)
+}
+
+pub fn set_report_rate_ms_at(
+    path: &str,
+    ms_target: u8,
+    target: Option<u8>,
+) -> std::io::Result<bool> {
     if !(1..=8).contains(&ms_target) {
         return Ok(false);
     }
     let Some(hz) = rate_code_to_hz(false, ms_target) else {
         return Ok(false);
     };
-    set_report_rate_hz_path(path, hz)
+    set_report_rate_hz_path(path, hz, target)
 }
 
 fn alternate_logitech_paths(first: &str) -> Vec<String> {
@@ -799,23 +1483,27 @@ fn alternate_logitech_paths(first: &str) -> Vec<String> {
 /// (e.g. a receiver shell interface that rejects HID++ with EPIPE), try the
 /// other Logitech hidraw nodes exposed by the daemon.
 pub fn set_dpi_any(path: &str, dpi: u16) -> std::io::Result<bool> {
-    if matches!(set_dpi(path, dpi), Ok(true)) {
+    set_dpi_at_any(path, dpi, None)
+}
+
+pub fn set_dpi_at_any(path: &str, dpi: u16, target: Option<u8>) -> std::io::Result<bool> {
+    if matches!(set_dpi_at(path, dpi, target), Ok(true)) {
         return Ok(true);
     }
     for p in alternate_logitech_paths(path) {
-        if matches!(set_dpi(&p, dpi), Ok(true)) {
+        if matches!(set_dpi_at(&p, dpi, target), Ok(true)) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-pub fn set_report_rate_ms_any(path: &str, ms_target: u8) -> std::io::Result<bool> {
-    if matches!(set_report_rate_ms(path, ms_target), Ok(true)) {
+pub fn set_report_rate_ms_any(path: &str, ms_target: u8, target: Option<u8>) -> std::io::Result<bool> {
+    if matches!(set_report_rate_ms_at(path, ms_target, target), Ok(true)) {
         return Ok(true);
     }
     for p in alternate_logitech_paths(path) {
-        if matches!(set_report_rate_ms(&p, ms_target), Ok(true)) {
+        if matches!(set_report_rate_ms_at(&p, ms_target, target), Ok(true)) {
             return Ok(true);
         }
     }

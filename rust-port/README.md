@@ -1,31 +1,114 @@
 # RawAccel Rust Mouse (Port)
 
 `/home/a/Masaüstü/AbrekMouse-main` (RawAccel Linux, C++) projesinin Rust portu.
+Amaç, C++ portu ve orijinal RawAccel davranışıyla uyumlu; çoklu cihaz, güvenli
+IPC, HID++ ve CLI/GUI paritesi tam bir Linux mouse ivme daemon'ı sunmak.
 
-## Kapsam (mevcut)
-- `crates/core`: math, config JSON/sanitize, accel modları (classic/power/natural/jump/synchronous/lookup/noaccel), EMA/smoothing, modifier pipeline, presets, Logitech discovery + HID++ temel tip/yardımcıları.
-- `crates/cli`: profil/listeleme/seçme/preset/parametre ayarı, config gösterme, daemon IPC komutları.
-- `crates/daemon`: Linux evdev/uinput daemon, subpixel remainder, raw_passthrough, config mtime reload, basit hotplug rescan, Unix socket IPC, HID++ temel transport/sorgu (DPI/report-rate okuma/yazma fonksiyonları).
-- `crates/gui`: GTK4 GUI iskeleti (sistem gtk4 dev paketleri gerekir).
-- `scripts/`: build/install/service/udev/desktop dosyaları.
+## Bileşenler
+- `crates/core`: accel matematiği (`classic`, `power`, `natural`, `jump`,
+  `synchronous`, `lookup`, `noaccel`), EMA/smoothing, modifier pipeline,
+  `dev_cfg`/`prof` şeması, native C++ config dönüşümü, Windows RawAccel
+  içe/dışa aktarımı, migration (`version_lt`), sanitize + açık validation,
+  atomik/fsync'li config kaydı, presetler ve Logitech HID++ yardımcıları.
+- `crates/cli`: C++ CLI paritesinde komut seti; `--json`, `--no-daemon`/
+  `--dry-run`, `-c/--config`, profil CRUD, `set-param`, `export`/`import`/
+  `diff`, `validate`, `reload`/`stop`, `status`/`monitor`/`latency`,
+  `receivers`/`hidpp`/`hidpp-set-*`, `set-config`/`set-active-app`/
+  `set-active-profile`, Windows import/export ve legacy `daemon-*`.
+- `crates/daemon`: çoklu cihaz mimarisi — cihaz başına `DeviceState`,
+  `Modifier`, subpixel remainder, zaman/telemetri/gecikme histogramı ve ayrı
+  uinput sanal cihazı (`<kaynak ad> (RawAccel)`). Nonblocking evdev + epoll +
+  inotify hotplug, 200 ms `match_app` debounce, gerçek polling rate ölçümü,
+  profil bazlı `disable` ve global `use_raw_input`, güvenli Unix socket IPC.
+- `crates/gui`: GTK4 arayüzü; JSON `status` paneli, telemetri/gecikme,
+  `match_app`/`device_id`, presetler, import/export, LUT, HID++ (DPI/rate/LOD/
+  battery/pairing/firmware), KDE çift ivme uyarısı + Flat düzeltmesi ve
+  pkexec ile shell'siz güvenli config/servis kurulumu.
+- `scripts/`: release build, kurulum, sertleştirilmiş systemd unit, udev
+  kuralları, libinput quirk'i ve masaüstü kısayolu.
 
-## Derleme/Test
+## Derleme / Test
 ```bash
-source "$HOME/.cargo/env"
-cd /home/a/Masaüstü/rust-mouse
-cargo check
-cargo test -p rawaccel-core
-bash scripts/build.sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cd /home/a/Masaüstü/AbrekMouse-main/rust-port
+cargo test --workspace
+cargo build --release -p rawaccel-core -p rawaccel-cli -p rawaccel-daemon
+cargo build --release --manifest-path crates/gui/Cargo.toml
 ```
+
+## Kurulum
+```bash
+sudo bash scripts/install.sh
+```
+Script; binary'leri `/usr/bin` altına kurar, mevcut
+`/etc/rawaccel/settings.json` dosyasına dokunmaz, sertleştirilmiş
+`rawaccel-rust.service` unit'ini, udev kurallarını, libinput quirk'ini
+(`/usr/share/libinput/50-rawaccel.quirks`) ve `uinput` modül yüklemesini
+kurar; çağıran kullanıcıyı `input` grubuna ekler. **Grup üyeliği için çıkış
+yapıp yeniden giriş yapın** (socket `root:input 0660`'dır ve `SO_PEERCRED`
+denetimi `input` grubu ister).
+
+## IPC
+Varsayılan socket yolu sırası: `$RAWACCEL_SOCKET` →
+`$XDG_RUNTIME_DIR/rawaccel.sock` → `/run/rawaccel.sock`.
+Güvenlik: `flock` tek örnek kilidi, canlı socket/non-socket yolu reddi, stale
+socket temizliği, `umask 0177` + `root:input 0660` (grup yoksa `0600`),
+`SO_PEERCRED` + NSS `getgrouplist` doğrulaması, 2 sn I/O timeout, 10 sn toplam
+istek süresi, 256 B komut satırı, 1 MiB / 5 sn `set_config` gövdesi, en fazla
+16 eşzamanlı istemci.
+
+Legacy komutlar (`ping`, `reload`, `get`, `active`, `devices`, `hidraw`,
+`hidpp-status`, `set-dpi`, `set-rate`, `set-rate-hz`, `battery`) yanıt
+biçimlerini korur. Yeni JSON komutları: `status`, `latency`,
+`set_active_app <app>`, `set_active_profile <name>`,
+`set_config <len>\n<json>`.
 
 ## CLI örnekleri
 ```bash
-cargo run -p rawaccel-cli -- path
-cargo run -p rawaccel-cli -- list
-cargo run -p rawaccel-cli -- show
-cargo run -p rawaccel-cli -- daemon-ping
-cargo run -p rawaccel-cli -- daemon-hidpp-status
+rawaccel-cli path
+rawaccel-cli list
+rawaccel-cli show
+rawaccel-cli set gaming
+rawaccel-cli create-preset cs2 cs2-ayar
+rawaccel-cli set-param default acceleration 0.006
+rawaccel-cli export default > default.json
+rawaccel-cli import default.json
+rawaccel-cli diff default default.json
+rawaccel-cli validate
+rawaccel-cli status --json
+rawaccel-cli monitor 500
+rawaccel-cli latency --json
+rawaccel-cli set-active-app cs2
+rawaccel-cli reload
+rawaccel-cli hidpp --json
+rawaccel-cli receivers --json
+rawaccel-cli hidpp-set-lod /dev/hidraw3 low
 ```
 
-## Not
-Bu port temel işlevleri ve derlenir altyapıyı kapsar. Orijinaldeki tüm GUI/HID++ özelliklerinin birebir tam paritesi ve donanım doğrulaması için ek iterasyon gerekir.
+## Config uyumluluğu
+- Rust şeması (`dev_cfg`/`prof`) korunur; mevcut canlı config'e dokunulmaz.
+- Native C++ config (`profile`, `dpi`, `polling_rate`, `disable`,
+  `speed_processor`, ...) algılanır ve açıkça Rust şemasına dönüştürülür;
+  bilinmeyen/bozuk container sessizce varsayılana düşürülmez.
+- `output_dpi=0` "output DPI normalizasyonu yok" sentinel'idir; sanitize 0'ı
+  korur, negatifi 0'a, `(0,1)` aralığını 1'e, `>32000` değerini 32000'e çeker.
+- Orijinal RawAccel'de bulunmayan `linear` accel modu eklenmez.
+- `save_config` atomik (temp + fsync + rename), symlink güvenli, izin/owner
+  korumalı ve eşzamanlı yazımlara dayanıklıdır.
+
+## Servis sertleştirmesi
+`scripts/rawaccel-rust.service` C++ referans unit ile eşleşir:
+`ProtectSystem=strict`, `ProtectHome=true`, `ProtectProc=invisible`,
+`ProcSubset=pid`, `MemoryDenyWriteExecute=true`, `NoNewPrivileges=true`,
+`RestrictAddressFamilies=AF_UNIX`, `IPAddressDeny=any`,
+`CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER`,
+`ReadWritePaths=/etc/rawaccel /run`, `SupplementaryGroups=input`, `Nice=-10`,
+`UMask=0077`. `DeviceAllow` ve `PrivateNetwork` bilinçli olarak kullanılmaz.
+
+## Bilinen sınırlar
+- Gerçek HID++ LOD/metadata/notification davranışı ve batarya yolları yalnızca
+  ilgili Logitech donanımıyla doğrulanabilir; kod ve hata yolları unit
+  testlerle kapsanır.
+- `uinput` çekirdek modülü mevcut değilse/derlenmemişse sanal cihaz
+  oluşturulamaz; `modules-load.d/rawaccel.conf` ve unit `ExecStartPre`
+  satırı yükleme için iki katman sağlar.

@@ -162,11 +162,12 @@ impl HidppLongPacket {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HidppFeatureMetadata {
     pub feature_id: u16,
     pub index: u8,
     pub flags: u8,
+    pub version: u8,
 }
 
 pub fn feature_name(feature_id: u16) -> &'static str {
@@ -175,13 +176,22 @@ pub fn feature_name(feature_id: u16) -> &'static str {
         0x0001 => "FEATURE_SET",
         0x0002 => "FEATURE_INFO",
         0x0003 => "DEVICE_FW_VERSION",
+        0x0004 => "DEVICE_UNIT_ID",
         0x0005 => "DEVICE_NAME",
+        0x0006 => "DEVICE_GROUPS",
         0x0007 => "DEVICE_FRIENDLY_NAME",
+        0x0008 => "KEEP_ALIVE",
+        0x0080 => "WIRELESS_SIGNAL_STRENGTH",
+        0x0104 => "CENTURION_BATTERY_SOC",
         0x1000 => "BATTERY_STATUS",
         0x1001 => "BATTERY_VOLTAGE",
         0x1004 => "UNIFIED_BATTERY",
         0x1300 => "LED_CONTROL",
+        0x1814 => "CHANGE_HOST",
+        0x1981 => "BACKLIGHT",
         0x1982 => "BACKLIGHT2",
+        0x1983 => "BACKLIGHT3",
+        0x1990 => "ILLUMINATION",
         0x1b04 => "REPROG_CONTROLS_V4",
         0x2201 => "ADJUSTABLE_DPI",
         0x2202 => "EXTENDED_ADJUSTABLE_DPI",
@@ -189,8 +199,236 @@ pub fn feature_name(feature_id: u16) -> &'static str {
         0x8060 => "REPORT_RATE",
         0x8061 => "EXTENDED_ADJUSTABLE_REPORT_RATE",
         0x8100 => "ONBOARD_PROFILES",
+        0x8040 => "BRIGHTNESS_CONTROL",
+        0x8071 => "RGB_EFFECTS",
         _ => "UNKNOWN",
     }
+}
+
+/// Logitech lift-off distance encoding: 1 = low, 2 = medium, 3 = high.
+/// 0 means "not supported / stage unused" and is rejected by firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidppLiftOffDistance {
+    Low = 1,
+    Medium = 2,
+    High = 3,
+}
+
+impl HidppLiftOffDistance {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "low" | "1" => Some(Self::Low),
+            "medium" | "med" | "2" => Some(Self::Medium),
+            "high" | "3" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Low),
+            2 => Some(Self::Medium),
+            3 => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Normalize an evdev/HID++ serial for identity comparison.  evdev by-id
+/// serials are lowercase with '-' separators (`d2-b0-fe-8c`), HID++ returns
+/// uppercase hex without separators (`D2B0FE8C`).
+pub fn hidpp_normalize_serial(serial: &str) -> String {
+    serial
+        .chars()
+        .filter(|c| *c != '-' && *c != ':')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn parse_hex4(s: &str) -> Option<u16> {
+    let b = s.as_bytes();
+    if b.len() != 4 {
+        return None;
+    }
+    let mut v: u16 = 0;
+    for &c in b {
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return None,
+        };
+        v = (v << 4) | d as u16;
+    }
+    Some(v)
+}
+
+/// Match a daemon-built evdev device_id against a HID++ identity.
+///
+/// Mirrors the C++ `hidpp_device_id_matches()` helper:
+///   usb:VVVV:PPPP:serial / usb:VVVV:PPPP:phys:... / usb:VVVV:PPPP:<path>
+///   usb:VVVV:PPPP / <serial> / <path>
+pub fn hidpp_device_id_matches(
+    device_id: &str,
+    vendor_id: u16,
+    product_id: u16,
+    hidpp_serial: &str,
+) -> bool {
+    const PREFIX_LEN: usize = 13; // "usb:" + 4 hex + ":" + 4 hex
+    let b = device_id.as_bytes();
+    if device_id.len() >= PREFIX_LEN && device_id.starts_with("usb:") && b[8] == b':' {
+        if let (Some(vid), Some(pid)) = (parse_hex4(&device_id[4..8]), parse_hex4(&device_id[9..13])) {
+            let tail = if device_id.len() > PREFIX_LEN && b[PREFIX_LEN] == b':' {
+                let tail = &device_id[PREFIX_LEN + 1..];
+                if !tail.is_empty() && !tail.starts_with("phys:") && !tail.starts_with('/') {
+                    Some(tail)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !hidpp_serial.is_empty() {
+                if let Some(serial) = tail {
+                    let want = hidpp_normalize_serial(hidpp_serial);
+                    return !want.is_empty() && want == hidpp_normalize_serial(serial);
+                }
+            }
+            return vid == vendor_id && pid == product_id;
+        }
+    }
+    if !device_id.is_empty() && !device_id.starts_with('/') && !hidpp_serial.is_empty() {
+        let want = hidpp_normalize_serial(hidpp_serial);
+        return !want.is_empty() && want == hidpp_normalize_serial(device_id);
+    }
+    false
+}
+
+fn read_be16(data: &[u8]) -> u16 {
+    u16::from_be_bytes([data[0], data[1]])
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HidppFirmwareRecord {
+    pub level: u8,
+    pub name: String,
+    pub major: u8,
+    pub minor: u8,
+    pub build: u16,
+    pub transport_flags: u8,
+    pub model_id: String,
+    pub extras_hex: String,
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02X}");
+    }
+    s
+}
+
+fn bounded_str(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+}
+
+/// Decode one DEVICE_FW_VERSION record: `[level, name(3), major, minor,
+/// build(2), transport flags, model ID(6), extras...]`.
+pub fn parse_firmware_record(payload: &[u8]) -> Option<HidppFirmwareRecord> {
+    if payload.is_empty() {
+        return None;
+    }
+    let mut r = HidppFirmwareRecord::default();
+    r.level = payload[0] & 0x0F;
+    if payload.len() >= 4 {
+        r.name = bounded_str(&payload[1..4]);
+    }
+    if payload.len() >= 8 {
+        r.major = payload[4];
+        r.minor = payload[5];
+        r.build = read_be16(&payload[6..8]);
+    } else if r.level == 2 && payload.len() >= 2 {
+        r.major = payload[1];
+    }
+    if payload.len() >= 9 {
+        r.transport_flags = payload[8];
+    }
+    if payload.len() >= 15 {
+        r.model_id = bytes_to_hex(&payload[9..15]);
+    }
+    let extras_offset = if payload.len() >= 8 { 8 } else { 1 };
+    if payload.len() > extras_offset {
+        r.extras_hex = bytes_to_hex(&payload[extras_offset..]);
+    }
+    Some(r)
+}
+
+/// Decode FEATURE_SET.GetFeatureId payload `[feature_hi, feature_lo, flags,
+/// version]`.
+pub fn parse_feature_metadata(index: u8, payload: &[u8]) -> Option<HidppFeatureMetadata> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let feature_id = read_be16(&payload[0..2]);
+    if feature_id == 0 {
+        return None;
+    }
+    Some(HidppFeatureMetadata {
+        feature_id,
+        index,
+        flags: payload[2],
+        version: payload[3],
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HidppPairingSlot {
+    pub slot: u8,
+    pub occupied: bool,
+    pub pid: u16,
+    pub name: String,
+    pub serial: String,
+    pub connection_type: u32,
+}
+
+/// Parse a read-only HID++ 1.0 receiver pairing-information response.
+pub fn parse_receiver_pairing(payload: &[u8], slot: u8, bolt: bool) -> Option<HidppPairingSlot> {
+    if slot == 0 {
+        return None;
+    }
+    let mut r = HidppPairingSlot {
+        slot,
+        ..Default::default()
+    };
+    if bolt {
+        if payload.len() < 4 {
+            return None;
+        }
+        r.occupied = payload[1] != 0 || payload[2] != 0 || payload[3] != 0;
+        r.pid = ((payload[3] as u16) << 8) | payload[2] as u16;
+        r.connection_type = 3;
+        if payload.len() >= 8 {
+            r.serial = bytes_to_hex(&payload[4..8]);
+        }
+        return Some(r);
+    }
+    if payload.len() < 8 {
+        return None;
+    }
+    r.occupied = payload[3] != 0 || payload[4] != 0;
+    r.pid = read_be16(&payload[3..5]);
+    r.connection_type = 1;
+    Some(r)
 }
 
 // HID++ 2.0 common constants
@@ -205,7 +443,9 @@ pub enum HidppFeature {
     FeatureSet = 0x0001,
     FeatureInfo = 0x0002,
     DeviceFwVersion = 0x0003,
+    DeviceUnitId = 0x0004,
     DeviceName = 0x0005,
+    DeviceFriendlyName = 0x0007,
     BatteryStatus = 0x1000,
     BatteryVoltage = 0x1001,
     CenturionBatterySoc = 0x0104,
@@ -281,5 +521,75 @@ mod tests {
     #[test]
     fn feature_name_known() {
         assert_eq!(feature_name(0x2201), "ADJUSTABLE_DPI");
+    }
+
+    #[test]
+    fn device_id_matches_composite_and_bare_serial() {
+        assert!(hidpp_device_id_matches("usb:046d:c09b:D2B0FE8C", 0x046d, 0xc09b, "D2B0FE8C"));
+        assert!(hidpp_device_id_matches("usb:046d:c09b:d2-b0-fe-8c", 0x046d, 0xc09b, "D2B0FE8C"));
+        // Different serials on the same model must not match when both carry one.
+        assert!(!hidpp_device_id_matches("usb:046d:c09b:AAAA1111", 0x046d, 0xc09b, "D2B0FE8C"));
+        // A serial-less composite id falls back to vid:pid.
+        assert!(hidpp_device_id_matches("usb:046d:c09b:phys:usb-0000:00:14.0-1/input0", 0x046d, 0xc09b, "D2B0FE8C"));
+        assert!(hidpp_device_id_matches("usb:046d:c09b", 0x046d, 0xc09b, "D2B0FE8C"));
+        assert!(!hidpp_device_id_matches("usb:046d:1234", 0x046d, 0xc09b, "D2B0FE8C"));
+        // Bare serial formats.
+        assert!(hidpp_device_id_matches("d2:b0:fe:8c", 0x046d, 0xc09b, "D2B0FE8C"));
+        assert!(!hidpp_device_id_matches("/dev/input/event6", 0x046d, 0xc09b, "D2B0FE8C"));
+        assert!(!hidpp_device_id_matches("", 0x046d, 0xc09b, "D2B0FE8C"));
+    }
+
+    #[test]
+    fn firmware_record_parsing() {
+        let mut p = vec![1u8, b'R', b'B', b'C', 1, 2, 0, 9, 0x0a];
+        p.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let r = parse_firmware_record(&p).unwrap();
+        assert_eq!(r.level, 1);
+        assert_eq!(r.name, "RBC");
+        assert_eq!((r.major, r.minor, r.build), (1, 2, 9));
+        assert_eq!(r.transport_flags, 0x0a);
+        assert_eq!(r.model_id, "112233445566");
+        assert!(parse_firmware_record(&[]).is_none());
+    }
+
+    #[test]
+    fn receiver_pairing_parsing() {
+        // Bolt WPID is stored little-endian on the wire (payload[3] high,
+        // payload[2] low), matching the C++ reference and Solaar.
+        let bolt = [0x51, 0x03, 0xa9, 0x01, 0xde, 0xad, 0xbe, 0xef];
+        let s = parse_receiver_pairing(&bolt, 1, true).unwrap();
+        assert!(s.occupied);
+        assert_eq!(s.pid, 0x01a9);
+        assert_eq!(s.connection_type, 3);
+        assert_eq!(s.serial, "DEADBEEF");
+        let bolt_prox = [0x51, 0x03, 0x9b, 0xc0, 0xde, 0xad, 0xbe, 0xef];
+        assert_eq!(parse_receiver_pairing(&bolt_prox, 1, true).unwrap().pid, 0xc09b);
+        let empty = [0x52, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!parse_receiver_pairing(&empty, 2, true).unwrap().occupied);
+        let unifying = [0, 0, 0, 0xc0, 0x9b, 0, 0, 0];
+        let s = parse_receiver_pairing(&unifying, 1, false).unwrap();
+        assert!(s.occupied);
+        assert_eq!(s.pid, 0xc09b);
+        assert!(parse_receiver_pairing(&unifying, 0, false).is_none());
+    }
+
+    #[test]
+    fn lift_off_distance_mapping() {
+        assert_eq!(HidppLiftOffDistance::parse("low"), Some(HidppLiftOffDistance::Low));
+        assert_eq!(HidppLiftOffDistance::parse("MEDIUM"), Some(HidppLiftOffDistance::Medium));
+        assert_eq!(HidppLiftOffDistance::parse("high"), Some(HidppLiftOffDistance::High));
+        assert_eq!(HidppLiftOffDistance::parse("0"), None);
+        assert_eq!(HidppLiftOffDistance::from_code(3), Some(HidppLiftOffDistance::High));
+        assert_eq!(HidppLiftOffDistance::from_code(0), None);
+    }
+
+    #[test]
+    fn feature_metadata_parsing() {
+        let m = parse_feature_metadata(5, &[0x22, 0x02, 0x01, 0x03]).unwrap();
+        assert_eq!(m.feature_id, 0x2202);
+        assert_eq!(m.index, 5);
+        assert_eq!(m.version, 3);
+        assert!(parse_feature_metadata(1, &[0, 0, 0, 0]).is_none());
+        assert!(parse_feature_metadata(1, &[0x22]).is_none());
     }
 }

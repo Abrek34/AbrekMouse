@@ -1,4 +1,26 @@
-KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
-SUBSYSTEM=="input", KERNEL=="event*", MODE="0660", GROUP="input"
-# Logitech HID++ hidraw nodes (DPI / report rate / battery control)
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", GROUP="input", MODE="0660", TAG+="uaccess"
+# RawAccel Rust port — udev rules
+#
+# Grants the 'input' group read-write access to:
+#   /dev/uinput        — virtual output mouse creation
+#   /dev/input/event*  — physical mice (ID_INPUT_MOUSE)
+#   /dev/hidraw*       — Logitech HID++ hardware control (DPI / report rate /
+#                        lift-off distance / battery) from the GUI and CLI
+#
+# The systemd service runs as root, so these rules mainly matter for running
+# rawaccel-daemon manually as an 'input' group member and for GUI/CLI HID++
+# access.  After installing them, add yourself to 'input' and re-login:
+#   sudo usermod -aG input "$USER"
+
+# uinput: virtual device creation.  TAG+="uaccess" is deliberately omitted;
+# the 'input' group is the intended boundary.
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
+
+# Physical Logitech mouse event nodes (vendor 0x046d), matching the C++
+# reference rules.  uaccess additionally grants the active seat user access;
+# the daemon itself runs as root and does not depend on this rule for
+# non-Logitech mice.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", ATTRS{idVendor}=="046d", MODE="0660", GROUP="input", TAG+="uaccess"
+
+# Logitech HID++ interface — uaccess additionally grants the active seat user
+# access regardless of group membership.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0660", GROUP="input", TAG+="uaccess"

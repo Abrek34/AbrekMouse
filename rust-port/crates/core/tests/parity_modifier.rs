@@ -281,3 +281,18 @@ fn live_reconfigure_keeps_active_smoother_state() {
     let after = m.modify(Vec2d::new(30.0, 0.0), 4.0);
     assert!(after.x > 15.0, "smoother state should persist across reconfigure, got {}", after.x);
 }
+
+#[test]
+fn output_dpi_zero_sentinel_skips_output_normalization() {
+    let mut p = Profile::default();
+    set_noaccel(&mut p);
+    p.output_dpi = 0.0;
+    p.yx_output_dpi_ratio = 2.0;
+    p.lr_output_dpi_ratio = 0.5;
+    p.ud_output_dpi_ratio = 2.0;
+    let mut m = Modifier::new_with_dpi(&p, 1.25);
+    // No output DPI normalization: counts pass 1:1.
+    assert_vec(m.modify(Vec2d::new(10.0, 20.0), 8.0), 10.0, 20.0, 1e-9, "dpi zero positive");
+    // Directional negative-only ratios still apply.
+    assert_vec(m.modify(Vec2d::new(-10.0, -20.0), 8.0), -5.0, -40.0, 1e-9, "dpi zero negative");
+}

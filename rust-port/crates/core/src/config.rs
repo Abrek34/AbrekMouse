@@ -272,7 +272,18 @@ impl Profile {
         self.domain_weights.y = finite_or(self.domain_weights.y, 1.0).clamp(0.0, 100.0);
         self.range_weights.x = finite_or(self.range_weights.x, 1.0).clamp(0.0, 100.0);
         self.range_weights.y = finite_or(self.range_weights.y, 1.0).clamp(0.0, 100.0);
-        self.output_dpi = finite_or(self.output_dpi, NORMALIZED_DPI).clamp(1.0, 100000.0);
+        // `output_dpi == 0` is the "no output-DPI normalization" sentinel
+        // (C++ Linux port CFG-1): preserve 0, clamp negatives to 0, values in
+        // (0,1) to 1, and the upper bound to 32000. Non-finite -> 1000, which
+        // then stays in range.
+        self.output_dpi = finite_or(self.output_dpi, NORMALIZED_DPI);
+        if self.output_dpi < 0.0 {
+            self.output_dpi = 0.0;
+        } else if self.output_dpi > 0.0 && self.output_dpi < 1.0 {
+            self.output_dpi = 1.0;
+        } else if self.output_dpi > 32000.0 {
+            self.output_dpi = 32000.0;
+        }
         self.yx_output_dpi_ratio = finite_or(self.yx_output_dpi_ratio, 1.0).clamp(0.01, 100.0);
         self.lr_output_dpi_ratio = finite_or(self.lr_output_dpi_ratio, 1.0).clamp(0.01, 100.0);
         self.ud_output_dpi_ratio = finite_or(self.ud_output_dpi_ratio, 1.0).clamp(0.01, 100.0);
@@ -657,10 +668,12 @@ fn validate_profile_inner(p: &Profile, path: &str, out: &mut Vec<String>) {
     }
     if !p.output_dpi.is_finite() {
         err("output DPI must be finite");
-    } else if p.output_dpi == 0.0 {
-        err("output DPI is 0");
     } else if p.output_dpi < 0.0 {
-        err("output DPI must be positive");
+        err("output DPI can not be negative");
+    } else if p.output_dpi > 0.0 && p.output_dpi < 1.0 {
+        err("output DPI must be 0 or at least 1");
+    } else if p.output_dpi > 32000.0 {
+        err("output DPI must be at most 32000");
     }
     for (name, v) in [
         ("Y/X output DPI ratio", p.yx_output_dpi_ratio),
@@ -791,8 +804,8 @@ impl DeviceConfig {
 
 /// Parse and validate a config JSON string without sanitizing it first, so
 /// invalid values are reported instead of silently masked.
-pub fn validate_config_json(text: &str) -> Result<Vec<String>, serde_json::Error> {
-    let cfg: AppConfig = serde_json::from_str(text)?;
+pub fn validate_config_json(text: &str) -> anyhow::Result<Vec<String>> {
+    let cfg = parse_config_str(text, MAX_PROFILES_FILE)?;
     Ok(validate_config(&cfg))
 }
 
@@ -818,17 +831,546 @@ pub fn find_config_path() -> PathBuf {
     etc
 }
 
+// ── Native (C++ port) schema detection, versioning and migration ────────────
+//
+// The Rust port stores device config under `dev_cfg` and the acceleration
+// profile under `prof`.  The C++ Linux port writes `profile` plus top-level
+// `dpi` / `polling_rate` / `disable`, uses array `domain_weights` /
+// `range_weights` / `cap`, `speed_processor`, and `lut_data` / `lut_length`.
+// A native config must never silently degrade to defaults: convert it
+// explicitly at the JSON boundary while keeping the Rust schema untouched.
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Lenient boolean reader matching C++ `bool_from_json_lenient`: accepts real
+/// booleans and numeric 0/1 (including 0.0/1.0).  Any other type is treated
+/// as absent so the struct default applies instead of rejecting the file.
+fn coerce_bool_field(obj: &mut Map<String, Value>, key: &str) {
+    let Some(v) = obj.get(key) else { return };
+    match v {
+        Value::Bool(_) => {}
+        Value::Number(n) => {
+            let b = match n.as_f64() {
+                Some(f) if f == 0.0 => Some(false),
+                Some(f) if f == 1.0 => Some(true),
+                _ => None,
+            };
+            match b {
+                Some(b) => { obj.insert(key.to_string(), Value::Bool(b)); }
+                None => { obj.remove(key); }
+            }
+        }
+        _ => { obj.remove(key); }
+    }
+}
+
+fn coerce_bool_aliases(obj: &mut Map<String, Value>, keys: &[&str]) {
+    for k in keys {
+        coerce_bool_field(obj, k);
+    }
+}
+
+fn parse_version_components(v: &str) -> Option<Vec<u64>> {
+    if v.is_empty() {
+        return None;
+    }
+    // The Rust port stamps `1.2.12-rust`; ignore a semver-style `-suffix`
+    // (and `+build`) for numeric comparison, but still reject malformed cores
+    // such as negative/empty/non-numeric components or INT_MAX overflow.
+    let core = v.split(['-', '+']).next().unwrap_or("");
+    if core.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for tok in core.split('.') {
+        if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u64 = tok.parse().ok()?;
+        if n > i32::MAX as u64 {
+            return None;
+        }
+        out.push(n);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Semantic-version "older than" comparison matching the C++ port:
+/// missing components count as zero; malformed/negative/empty/overflowing
+/// components make the left side "older than everything" (the C++ rule that
+/// prevents corrupt stored versions from permanently blocking migration).
+pub fn version_lt(lhs: &str, rhs: &str) -> bool {
+    let Some(a) = parse_version_components(lhs) else {
+        return true;
+    };
+    let Some(b) = parse_version_components(rhs) else {
+        return false;
+    };
+    let depth = a.len().max(b.len());
+    for i in 0..depth {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av < bv;
+        }
+    }
+    false
+}
+
+fn migrate_lookup_gain(cfg: &mut AppConfig) {
+    fn fix(a: &mut AccelArgs) {
+        if a.mode != AccelMode::Lookup || !a.gain {
+            return;
+        }
+        let pairs = ((a.length.max(0) as usize) / 2)
+            .min(a.data.len() / 2)
+            .min(LUT_POINTS_CAPACITY);
+        for i in 0..pairs {
+            let x = a.data[i * 2] as f64;
+            let y = a.data[i * 2 + 1] as f64;
+            if !(x > 0.0) {
+                continue;
+            }
+            let product = y * x;
+            // Drop the rewrite if the float cast would overflow to infinity;
+            // a persisted Inf turns into JSON null and breaks the next load.
+            if product.is_finite() && (product as f32).is_finite() {
+                a.data[i * 2 + 1] = product as f32;
+            }
+        }
+    }
+    for dp in &mut cfg.profiles {
+        fix(&mut dp.prof.accel_x);
+        fix(&mut dp.prof.accel_y);
+    }
+}
+
+/// Version-gated config migration.  Mirrors C++ `migrate_config`:
+///  - current exact version -> no-op
+///  - blank/legacy or `< 0.4.0` -> rescale lookup+gain LUT y values by x
+///    (old semantic stored direct gain, new stores output speed)
+///  - when anything migrated, sanitize once more and stamp current version.
+pub fn migrate_config(cfg: &mut AppConfig) -> bool {
+    if cfg.version == RAWACCEL_VERSION {
+        return false;
+    }
+    let mut migrated = false;
+    if cfg.version.is_empty() {
+        migrated = true;
+    }
+    if version_lt(&cfg.version, "0.3.0") {
+        migrated = true;
+    }
+    if cfg.version.is_empty() || version_lt(&cfg.version, "0.4.0") {
+        migrate_lookup_gain(cfg);
+        migrated = true;
+    }
+    if migrated {
+        for dp in &mut cfg.profiles {
+            dp.sanitize();
+        }
+        cfg.version = RAWACCEL_VERSION.to_string();
+    }
+    migrated
+}
+
+/// Version written on serialization/save: never downgrade a file from a
+/// newer binary; stamp current when absent or older.
+pub fn effective_version(cfg: &AppConfig) -> String {
+    if cfg.version.is_empty() || version_lt(&cfg.version, RAWACCEL_VERSION) {
+        RAWACCEL_VERSION.to_string()
+    } else {
+        cfg.version.clone()
+    }
+}
+
+fn value_as_finite_f64(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|f| f.is_finite())
+}
+
+fn normalize_vec2_value(v: &Value, def: (f64, f64)) -> Value {
+    match v {
+        Value::Array(a) => {
+            let x = a.first().and_then(value_as_finite_f64).unwrap_or(def.0);
+            let y = a.get(1).and_then(value_as_finite_f64).unwrap_or(def.1);
+            serde_json::json!({ "x": x, "y": y })
+        }
+        Value::Object(m) => {
+            let x = m.get("x").and_then(value_as_finite_f64).unwrap_or(def.0);
+            let y = m.get("y").and_then(value_as_finite_f64).unwrap_or(def.1);
+            serde_json::json!({ "x": x, "y": y })
+        }
+        _ => serde_json::json!({ "x": def.0, "y": def.1 }),
+    }
+}
+
+fn normalize_accel_args_obj(mut a: Map<String, Value>) -> Map<String, Value> {
+    coerce_bool_aliases(&mut a, &["gain"]);
+    if let Some(cap) = a.get("cap").cloned() {
+        let (dx, dy) = (15.0, 1.5);
+        let normalized = match cap {
+            Value::Array(arr) => {
+                let x = arr.first().and_then(value_as_finite_f64).unwrap_or(dx);
+                let y = arr.get(1).and_then(value_as_finite_f64).unwrap_or(dy);
+                serde_json::json!({ "x": x, "y": y })
+            }
+            Value::Object(cm) => {
+                let x = cm.get("x").and_then(value_as_finite_f64).unwrap_or(dx);
+                let y = cm.get("y").and_then(value_as_finite_f64).unwrap_or(dy);
+                serde_json::json!({ "x": x, "y": y })
+            }
+            _ => serde_json::json!({ "x": dx, "y": dy }),
+        };
+        a.insert("cap".into(), normalized);
+    }
+    if let Some(lut) = a.remove("lut_data") {
+        a.entry("data".to_string()).or_insert(lut);
+    }
+    if let Some(len) = a.remove("lut_length") {
+        a.entry("length".to_string()).or_insert(len);
+    }
+    a
+}
+
+fn normalize_speed_args_obj(mut sp: Map<String, Value>) -> Map<String, Value> {
+    coerce_bool_aliases(&mut sp, &["whole"]);
+    sp
+}
+
+fn normalize_profile_obj(mut p: Map<String, Value>) -> Map<String, Value> {
+    coerce_bool_aliases(&mut p, &["raw_passthrough"]);
+    for (key, def) in [
+        ("domain_weights", (1.0, 1.0)),
+        ("range_weights", (1.0, 1.0)),
+    ] {
+        if let Some(v) = p.get(key).cloned() {
+            p.insert(key.into(), normalize_vec2_value(&v, def));
+        }
+    }
+    if let Some(sp) = p.remove("speed_processor") {
+        p.entry("speed_processor_args".to_string()).or_insert(sp);
+    }
+    if let Some(Value::Object(sp)) = p.remove("speed_processor_args") {
+        p.insert("speed_processor_args".into(), Value::Object(normalize_speed_args_obj(sp)));
+    }
+    for axis in ["accel_x", "accel_y"] {
+        if let Some(Value::Object(ax)) = p.remove(axis) {
+            p.insert(axis.into(), Value::Object(normalize_accel_args_obj(ax)));
+        }
+    }
+    p
+}
+
+fn normalize_dev_cfg_obj(mut dc: Map<String, Value>) -> Map<String, Value> {
+    let bool_keys = [
+        "disable",
+        "set_extra_info",
+        "setExtraInfo",
+        "poll_time_lock",
+        "pollTimeLock",
+        "Use constant time interval based on polling rate",
+    ];
+    coerce_bool_aliases(&mut dc, &bool_keys);
+    dc
+}
+
+fn is_rust_device_profile(obj: &Map<String, Value>) -> bool {
+    obj.contains_key("dev_cfg") || obj.contains_key("prof")
+}
+
+fn convert_native_device_profile(mut obj: Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for k in ["name", "device_id", "match_app"] {
+        if let Some(v) = obj.remove(k) {
+            out.insert(k.to_string(), v);
+        }
+    }
+    // Historical hand-edited aliases for "all devices".
+    if let Some(Value::String(id)) = out.get("device_id") {
+        if id == "(all)" || id == "all" || id == "*" {
+            out.insert("device_id".into(), Value::String(String::new()));
+        }
+    }
+
+    let mut dc = Map::new();
+    for k in [
+        "dpi",
+        "polling_rate",
+        "disable",
+        "set_extra_info",
+        "poll_time_lock",
+        "minimum_time",
+        "maximum_time",
+    ] {
+        if let Some(v) = obj.remove(k) {
+            dc.insert(k.to_string(), v);
+        }
+    }
+    // C++ aliases if any appear at device level.
+    for (from, to) in [
+        ("setExtraInfo", "set_extra_info"),
+        ("pollTimeLock", "poll_time_lock"),
+        ("pollingRate", "polling_rate"),
+        ("minimumTime", "minimum_time"),
+        ("maximumTime", "maximum_time"),
+    ] {
+        if let Some(v) = obj.remove(from) {
+            dc.entry(to.to_string()).or_insert(v);
+        }
+    }
+    out.insert("dev_cfg".into(), Value::Object(normalize_dev_cfg_obj(dc)));
+
+    let mut prof = match obj.remove("profile") {
+        Some(Value::Object(p)) => normalize_profile_obj(p),
+        _ => Map::new(),
+    };
+    // C++ device_profile_from_json mirrors the outer name into the inner one.
+    if let Some(Value::String(name)) = out.get("name") {
+        if !name.is_empty() {
+            prof.insert("name".into(), Value::String(name.clone()));
+        }
+    }
+    out.insert("prof".into(), Value::Object(prof));
+    out
+}
+
+fn normalize_rust_device_profile(mut obj: Map<String, Value>) -> Map<String, Value> {
+    if let Some(Value::Object(dc)) = obj.remove("dev_cfg") {
+        obj.insert("dev_cfg".into(), Value::Object(normalize_dev_cfg_obj(dc)));
+    }
+    if let Some(Value::Object(prof)) = obj.remove("prof") {
+        obj.insert("prof".into(), Value::Object(normalize_profile_obj(prof)));
+    }
+    obj
+}
+
+/// Parse a root JSON value into the Rust `AppConfig` schema, accepting both
+/// the Rust `dev_cfg`/`prof` layout and the native C++ port layout.  Rejects
+/// malformed container types instead of silently defaulting (which a later
+/// save would persist as data loss).
+fn parse_app_config_value(value: Value, max_profiles: usize) -> anyhow::Result<AppConfig> {
+    let root = match value {
+        Value::Null => return Ok(AppConfig::default()),
+        Value::Object(m) => m,
+        other => anyhow::bail!(
+            "config root must be an object, got {}",
+            json_type_name(&other)
+        ),
+    };
+    let mut root = root;
+
+    match root.get("version") {
+        Some(Value::String(_)) => {}
+        Some(_) => {
+            // C++ ignores a non-string version and treats it as unset.
+            root.insert("version".into(), Value::String(String::new()));
+        }
+        None => {
+            // Distinguish an absent version from an explicit "1.0.0": legacy
+            // files without a version field must run the pre-0.4 migration.
+            root.insert("version".into(), Value::String(String::new()));
+        }
+    }
+    match root.get("active_profile") {
+        Some(Value::String(_)) | None => {}
+        Some(_) => {
+            root.remove("active_profile");
+        }
+    }
+    coerce_bool_field(&mut root, "use_raw_input");
+
+    match root.remove("profiles") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            let total = arr.len();
+            if total > max_profiles {
+                if max_profiles >= MAX_PROFILES_FILE {
+                    anyhow::bail!(
+                        "too many profiles: {total} (maximum {max_profiles}); refusing to load"
+                    );
+                }
+                eprintln!(
+                    "rawaccel: dropping {} profile(s) beyond the retained cap of {max_profiles} (SEC-9)",
+                    total - max_profiles
+                );
+            }
+            let mut profiles = Vec::with_capacity(total.min(max_profiles));
+            for (i, pj) in arr.into_iter().take(max_profiles).enumerate() {
+                let Value::Object(pobj) = pj else {
+                    anyhow::bail!(
+                        "config field 'profiles[{i}]' must be an object, got {}",
+                        json_type_name(&pj)
+                    );
+                };
+                let converted = if is_rust_device_profile(&pobj) {
+                    normalize_rust_device_profile(pobj)
+                } else {
+                    convert_native_device_profile(pobj)
+                };
+                profiles.push(Value::Object(converted));
+            }
+            root.insert("profiles".into(), Value::Array(profiles));
+        }
+        Some(other) => anyhow::bail!(
+            "config field 'profiles' must be an array, got {}",
+            json_type_name(&other)
+        ),
+    }
+
+    let cfg: AppConfig = serde_json::from_value(Value::Object(root))
+        .map_err(|e| anyhow::anyhow!("invalid config: {e}"))?;
+    Ok(cfg)
+}
+
+fn parse_config_str(text: &str, max_profiles: usize) -> anyhow::Result<AppConfig> {
+    let value: Value = serde_json::from_str(text)?;
+    parse_app_config_value(value, max_profiles)
+}
+
+/// Resolve the deepest existing ancestor of `path` (following symlinks) and
+/// re-append the not-yet-created tail.  Mirrors the C++ CLI/daemon
+/// `resolve_config_target()`, so a path containing `..` or a symlinked parent
+/// is checked by its real target.
+pub fn resolve_config_target(path: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(path) {
+        return real;
+    }
+    let mut head = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&head) {
+            Ok(mut base) => {
+                for part in tail.iter().rev() {
+                    base.push(part);
+                }
+                return base;
+            }
+            Err(_) => {
+                let Some(name) = head.file_name() else {
+                    // Relative path with no directory component left: resolve
+                    // against the current working directory.
+                    if let Ok(cwd) = std::env::current_dir() {
+                        let mut base = cwd;
+                        for part in tail.iter().rev() {
+                            base.push(part);
+                        }
+                        return base;
+                    }
+                    return path.to_path_buf();
+                };
+                tail.push(name.to_os_string());
+                if !head.pop() {
+                    // Reached the root without resolving (rare); fall back.
+                    let mut base = PathBuf::from("/");
+                    for part in tail.iter().rev() {
+                        base.push(part);
+                    }
+                    return base;
+                }
+            }
+        }
+    }
+}
+
+fn check_config_path_policy(canonical: &Path) -> Result<(), String> {
+    let s = canonical.to_string_lossy();
+    if !s.ends_with(".json") {
+        return Err(format!(
+            "Config path '{s}' does not have a .json extension."
+        ));
+    }
+    for bad in ["/proc/", "/sys/", "/dev/"] {
+        if s.starts_with(bad) {
+            return Err(format!(
+                "Config path '{s}' is in a disallowed directory."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a config path with the shared CLI/daemon policy:
+///   1. non-empty; resolved target must end in `.json`
+///   2. resolved target must not be under /proc/, /sys/ or /dev/
+///   3. an existing target must be a regular file <= 4 MB
+///   4. with `require_existing_parent`, a missing target's parent must exist
+///
+/// Returns the resolved path on success.
+pub fn validate_config_path(path: &Path, require_existing_parent: bool) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("Config path is empty.".into());
+    }
+    let canonical = resolve_config_target(path);
+    check_config_path_policy(&canonical)?;
+    let exists = match fs::symlink_metadata(&canonical) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                // Follow symlink to check the real target type.
+                match fs::metadata(&canonical) {
+                    Ok(m) if m.is_file() => {}
+                    _ => {
+                        return Err(format!(
+                            "Config path '{}' is not a regular file.",
+                            canonical.display()
+                        ))
+                    }
+                }
+            }
+            let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
+            if meta.len() > 4 * 1024 * 1024 {
+                return Err(format!(
+                    "Config file is too large ({} bytes, max 4194304).",
+                    meta.len()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("Config path '{}': {e}", canonical.display())),
+    };
+    if require_existing_parent && !exists {
+        let parent = canonical
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        match fs::metadata(&parent) {
+            Ok(m) if m.is_dir() => {}
+            _ => {
+                return Err(format!(
+                    "Config directory '{}' does not exist.",
+                    parent.display()
+                ))
+            }
+        }
+    }
+    Ok(canonical)
+}
+
 pub fn load_config(path: &Path) -> anyhow::Result<AppConfig> {
     let text = fs::read_to_string(path)?;
-    let mut cfg: AppConfig = serde_json::from_str(&text)?;
+    let mut cfg = parse_config_str(&text, MAX_PROFILES_FILE)?;
     cfg.sanitize();
+    let migrated = migrate_config(&mut cfg);
+    if migrated {
+        cfg.sanitize();
+    }
     Ok(cfg)
 }
 
 /// Load a config without sanitizing it, for explicit validation/reporting.
 pub fn load_config_raw(path: &Path) -> anyhow::Result<AppConfig> {
     let text = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&text)?)
+    parse_config_str(&text, MAX_PROFILES_FILE)
 }
 
 /// Validate the file as stored on disk (before load-time sanitization masks
@@ -839,21 +1381,122 @@ pub fn validate_config_file(path: &Path) -> anyhow::Result<Vec<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let cfg: AppConfig = serde_json::from_str(&text)?;
+    let cfg = parse_config_str(&text, MAX_PROFILES_FILE)?;
     Ok(validate_config(&cfg))
 }
 
+/// Atomically save a config:
+///  - resolves symlinks so the live link is preserved
+///  - sanitizes a copy and stamps the effective version
+///  - writes a unique O_EXCL|O_NOFOLLOW temp file beside the target,
+///    preserving the old file's mode/owner and fsyncing before rename
+///  - snapshots the previous file as `.bak` via hard link (no ENOENT window)
+///  - fsyncs the parent directory after the atomic rename.
 pub fn save_config(cfg: &AppConfig, path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(cfg)?;
-    fs::write(&tmp, text)?;
-    fs::rename(tmp, path)?;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    if cfg.profiles.len() > MAX_PROFILES_FILE {
+        anyhow::bail!(
+            "too many profiles: {} (maximum {MAX_PROFILES_FILE}); refusing to save",
+            cfg.profiles.len()
+        );
+    }
+
+    let target: PathBuf = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) => path.to_path_buf(),
+    };
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf());
+    if let Some(parent) = &parent {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut cleaned = cfg.clone();
+    for dp in &mut cleaned.profiles {
+        dp.sanitize();
+    }
+    cleaned.version = effective_version(&cleaned);
+    let mut text = serde_json::to_string_pretty(&cleaned)?;
+    text.push('\n');
+
+    // Preserve permission bits and ownership of an existing regular file.
+    let mut mode: u32 = 0o600;
+    let mut keep_owner: Option<(u32, u32)> = None;
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_file() {
+            mode = meta.mode() & 0o777;
+            keep_owner = Some((meta.uid(), meta.gid()));
+        }
+    }
+
+    fn append_suffix(p: &Path, suffix: &str) -> PathBuf {
+        let mut os = p.as_os_str().to_os_string();
+        os.push(suffix);
+        PathBuf::from(os)
+    }
+
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = append_suffix(&target, &format!(".{pid}.{seq}.tmp"));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = opts.open(&tmp_path).map_err(|e| {
+        anyhow::anyhow!("cannot write temp config {}: {e}", tmp_path.display())
+    })?;
+
+    let write_result: anyhow::Result<()> = (|| {
+        let fd = file.as_raw_fd();
+        // fchmod applies the exact preserved mode past the process umask.
+        unsafe {
+            let _ = libc::fchmod(fd, mode as libc::mode_t);
+            if let Some((uid, gid)) = keep_owner {
+                let _ = libc::fchown(fd, uid, gid);
+            }
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // One generation of history: hard-link the old inode to a private name,
+    // then rename over `.bak` (replaces a symlink entry without following it).
+    if target.exists() {
+        let bak_path = append_suffix(&target, ".bak");
+        let bak_tmp = append_suffix(&target, &format!(".{pid}.{seq}.bak.tmp"));
+        let _ = fs::remove_file(&bak_tmp);
+        if fs::hard_link(&target, &bak_tmp).is_ok() {
+            if fs::rename(&bak_tmp, &bak_path).is_err() {
+                let _ = fs::remove_file(&bak_tmp);
+            }
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        anyhow::bail!("cannot replace config file {}: {e}", target.display());
+    }
+
+    // Best-effort directory fsync so the rename itself is durable.
+    let dir_path = parent.unwrap_or_else(|| PathBuf::from("."));
+    if let Ok(dir) = fs::File::open(&dir_path) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
 pub fn profile_to_json(p: &DeviceProfile) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(p)
+    // Single-line form: `export` emits one profile per line (line-stream), so
+    // pretty-printing here would break `export | import` round-trips.
+    serde_json::to_string(p)
 }
 
 pub fn profile_from_json(s: &str) -> Result<DeviceProfile, serde_json::Error> {
@@ -863,12 +1506,18 @@ pub fn profile_from_json(s: &str) -> Result<DeviceProfile, serde_json::Error> {
 }
 
 pub fn app_config_to_json(cfg: &AppConfig) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(cfg)
+    let mut out = cfg.clone();
+    out.version = effective_version(cfg);
+    serde_json::to_string_pretty(&out)
 }
 
-pub fn app_config_from_json(s: &str) -> Result<AppConfig, serde_json::Error> {
-    let mut cfg: AppConfig = serde_json::from_str(s)?;
+pub fn app_config_from_json(s: &str) -> anyhow::Result<AppConfig> {
+    let mut cfg = parse_config_str(s, MAX_PROFILES)?;
     cfg.sanitize();
+    let migrated = migrate_config(&mut cfg);
+    if migrated {
+        cfg.sanitize();
+    }
     Ok(cfg)
 }
 

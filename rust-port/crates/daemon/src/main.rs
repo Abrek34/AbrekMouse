@@ -1,565 +1,696 @@
-use anyhow::{Context, Result};
-use rawaccel_core::accel::Modifier;
-use rawaccel_core::config::{find_config_path, load_config, AppConfig, DeviceProfile};
-use rawaccel_core::math::Vec2d;
+use anyhow::{bail, Context, Result};
+use rawaccel_core::config::{
+    find_config_path, load_config, validate_config_file, AppConfig,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+mod ipc;
+mod latency;
+mod state;
+
+#[cfg(target_os = "linux")]
+mod device;
 #[cfg(target_os = "linux")]
 mod hidpp_transport;
 
-#[derive(Clone)]
-struct Shared {
-    config_path: PathBuf,
-    cfg: AppConfig,
-    active: DeviceProfile,
-    mtime: Option<std::time::SystemTime>,
-    dirty: bool,
-    grabbed_devices: Vec<String>,
+use ipc::IpcServer;
+use state::Shared;
+
+/// C++ `kActiveAppDebounceNs`: coalesce focus flapping before re-applying profiles.
+const APP_DEBOUNCE: Duration = Duration::from_millis(200);
+
+pub fn log_msg(msg: impl AsRef<str>) {
+    println!("[rawaccel] {}", msg.as_ref());
 }
 
-fn load_shared(config_path: PathBuf) -> Result<Shared> {
-    let mtime = std::fs::metadata(&config_path).and_then(|m| m.modified()).ok();
-    let cfg = load_config(&config_path).with_context(|| format!("failed to load config: {}", config_path.display()))?;
-    let active = cfg.active_profile().cloned().context("no active profile")?;
-    Ok(Shared { config_path, cfg, active, mtime, dirty: false, grabbed_devices: Vec::new() })
+pub fn log_err(msg: impl AsRef<str>) {
+    eprintln!("[rawaccel] {}", msg.as_ref());
+}
+
+fn print_usage() {
+    println!(
+        "Usage: rawaccel-daemon [OPTIONS] [CONFIG]\n\
+         \n\
+         Options:\n\
+           -c, --config <PATH>   Config file (default: {})\n\
+               --socket <PATH>   IPC socket path (default: $RAWACCEL_SOCKET, $XDG_RUNTIME_DIR/rawaccel.sock, /run/rawaccel.sock)\n\
+           -v, --verbose         Accepted for compatibility\n\
+           -h, --help            Show this help\n\
+           -V, --version         Show version\n\
+         \n\
+         Signals:\n\
+           SIGHUP   Reload config from disk\n\
+           SIGUSR1  Dump per-device latency stats\n\
+           SIGINT/SIGTERM  Release devices and stop",
+        find_config_path().display()
+    );
+}
+
+fn parse_args() -> Result<(PathBuf, Option<PathBuf>)> {
+    let mut args = std::env::args().skip(1);
+    let mut config: Option<PathBuf> = None;
+    let mut socket: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("rawaccel-daemon {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-v" | "--verbose" => {}
+            "-c" | "--config" => {
+                let v = args.next().context("option requires a path argument")?;
+                if v.starts_with('-') {
+                    bail!("option requires a path argument (got '{v}')");
+                }
+                config = Some(PathBuf::from(v));
+            }
+            "--socket" => {
+                let v = args.next().context("--socket requires a path argument")?;
+                if v.starts_with('-') {
+                    bail!("--socket requires a path argument (got '{v}')");
+                }
+                socket = Some(PathBuf::from(v));
+            }
+            s if s.starts_with("--config=") => {
+                let v = &s["--config=".len()..];
+                if v.is_empty() {
+                    bail!("--config requires a path argument");
+                }
+                config = Some(PathBuf::from(v));
+            }
+            s if s.starts_with("--socket=") => {
+                let v = &s["--socket=".len()..];
+                if v.is_empty() {
+                    bail!("--socket requires a path argument");
+                }
+                socket = Some(PathBuf::from(v));
+            }
+            s if s.starts_with('-') => bail!("unknown option: {s}"),
+            s => {
+                if config.is_none() {
+                    config = Some(PathBuf::from(s));
+                } else {
+                    bail!("unexpected argument: {s}");
+                }
+            }
+        }
+    }
+    Ok((config.unwrap_or_else(find_config_path), socket))
 }
 
 fn main() -> Result<()> {
-    let config_path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(find_config_path);
-    let shared = Arc::new(Mutex::new(load_shared(config_path.clone())?));
+    let (config_path, socket_opt) = parse_args()?;
+
+    #[cfg(target_os = "linux")]
+    install_signal_handlers();
+
+    let (cfg, mtime) = match load_config(&config_path) {
+        Ok(c) => {
+            if let Ok(errors) = validate_config_file(&config_path) {
+                if !errors.is_empty() {
+                    log_err(format!(
+                        "config validation found {} issue(s); loading sanitized values ({} ...)",
+                        errors.len(),
+                        errors[0]
+                    ));
+                }
+            }
+            let mtime = std::fs::metadata(&config_path).and_then(|m| m.modified()).ok();
+            (c, mtime)
+        }
+        Err(e) => {
+            log_err(format!(
+                "failed to load config {}: {e}; using in-memory defaults",
+                config_path.display()
+            ));
+            (AppConfig::default(), None)
+        }
+    };
+
+    let shared = Arc::new(Mutex::new(Shared::new(config_path.clone(), cfg, mtime)));
     {
-        let s = shared.lock().unwrap();
-        println!("rawaccel-daemon (rust port) starting");
-        println!("config: {}", s.config_path.display());
-        println!("active profile: {}", s.active.name);
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.running = true;
     }
+    log_msg("rawaccel-daemon (Rust port) starting");
+    log_msg(format!("config: {}", config_path.display()));
 
     #[cfg(target_os = "linux")]
     {
-        start_ipc_server(shared.clone())?;
-        return run_linux(shared);
+        let ipc = IpcServer::start(shared.clone(), socket_opt)?;
+        log_msg(format!("ipc socket: {}", ipc.path().display()));
+        let result = run_linux(shared.clone(), &config_path);
+        {
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.running = false;
+            s.devices.clear();
+        }
+        drop(ipc);
+        result
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _s = shared.lock().unwrap();
-        println!("Linux evdev/uinput daemon is only supported on Linux.");
+        let _ = socket_opt;
+        log_msg("Linux evdev/uinput daemon is only supported on Linux");
         Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
-fn socket_path() -> PathBuf {
-    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(rt).join("rawaccel-rust.sock")
-    } else {
-        PathBuf::from("/tmp/rawaccel-rust.sock")
-    }
-}
+mod linux_loop {
+    use super::{log_err, log_msg, state::Shared};
+    use crate::device::{open_sets, scan_mouse_candidates, DeviceState, ProcessResult};
+    use crate::state::{find_profile, neutral_profile};
+    use crate::APP_DEBOUNCE;
+    use anyhow::{bail, Result};
+    use rawaccel_core::config::{load_config, AppConfig, DeviceProfile};
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-fn start_ipc_server(shared: Arc<Mutex<Shared>>) -> Result<()> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    let path = socket_path();
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
-    println!("ipc socket: {}", path.display());
-    std::thread::spawn(move || {
-        let mut last_err_log = std::time::Instant::now() - std::time::Duration::from_secs(60);
-        loop {
-            let (mut stream, _) = match listener.accept() {
-                Ok(v) => v,
-                Err(e) => {
-                    if last_err_log.elapsed() >= std::time::Duration::from_secs(5) {
-                        eprintln!("ipc accept error: {e}");
-                        last_err_log = std::time::Instant::now();
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    continue;
-                }
-            };
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-            let shared2 = shared.clone();
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let mut reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => return });
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() { return; }
-            let cmd = line.trim().to_string();
-            let resp = match cmd.as_str() {
-                "ping" => "pong\n".to_string(),
-                "reload" => {
-                    let mut s = shared2.lock().unwrap();
-                    let p = s.config_path.clone();
-                    match load_shared(p) {
-                        Ok(mut ns) => {
-                            ns.grabbed_devices = s.grabbed_devices.clone();
-                            ns.dirty = true;
-                            *s = ns;
-                            "ok\n".to_string()
-                        }
-                        Err(e) => format!("error: {e}\n"),
-                    }
-                }
-                "get" => {
-                    let s = shared2.lock().unwrap();
-                    match serde_json::to_string(&s.active.prof) {
-                        Ok(j) => j + "\n",
-                        Err(e) => format!("error: {e}\n"),
-                    }
-                }
-                "active" => {
-                    let s = shared2.lock().unwrap();
-                    format!("{}\n", s.active.name)
-                }
-                "devices" => {
-                    let s = shared2.lock().unwrap();
-                    if s.grabbed_devices.is_empty() { "none\n".to_string() }
-                    else { s.grabbed_devices.join("\n") + "\n" }
-                }
-                "hidraw" => {
-                    let devs = crate::hidpp_transport::scan_logitech_hidraw();
-                    if devs.is_empty() { "none\n".to_string() }
-                    else {
-                        let mut out = String::new();
-                        for (p, info) in devs {
-                            out.push_str(&format!(
-                                "{} vendor={:04x} product={:04x} name={}\n",
-                                p,
-                                info.vendor as u16,
-                                info.product as u16,
-                                crate::hidpp_transport::hidraw_name(&p)
-                            ));
-                        }
-                        out
-                    }
-                }
-                "hidpp-status" => {
-                    let devs = crate::hidpp_transport::scan_logitech_hidraw();
-                    if devs.is_empty() { "none\n".to_string() }
-                    else {
-                        let mut out = String::new();
-                        for (p, _) in devs {
-                            match crate::hidpp_transport::query_basic_status(&p) {
-                                Ok(st) => {
-                                    out.push_str(&format!(
-                                        "path={} name={} dev_index={} dpi={:?} rate_ms={:?} rate_hz={:?} rate_supported_hz={:?} dpi_list={:?}\n",
-                                        st.path,
-                                        crate::hidpp_transport::hidraw_name(&st.path),
-                                        st.device_index,
-                                        st.dpi,
-                                        st.report_rate_ms,
-                                        st.report_rate_hz,
-                                        st.report_rate_supported_hz,
-                                        st.dpi_list
-                                    ));
-                                }
-                                Err(e) => { out.push_str(&format!("path={} error={}\n", p, e)); }
-                            }
-                        }
-                        out
-                    }
-                }
-                c if c.starts_with("set-dpi ") => {
-                    let parts: Vec<&str> = c.split_whitespace().collect();
-                    if parts.len() != 3 { "error: usage set-dpi <hidraw_path> <dpi>\n".to_string() }
-                    else if let Ok(dpi) = parts[2].parse::<u16>() {
-                        match crate::hidpp_transport::set_dpi_any(parts[1], dpi) { Ok(true)=>"ok\n".to_string(), Ok(false)=>"error: not supported\n".to_string(), Err(e)=>format!("error: {e}\n") }
-                    } else { "error: invalid dpi\n".to_string() }
-                }
-                c if c.starts_with("set-rate-hz ") => {
-                    let parts: Vec<&str> = c.split_whitespace().collect();
-                    if parts.len() != 3 { "error: usage set-rate-hz <hidraw_path> <hz>\n".to_string() }
-                    else if let Ok(hz) = parts[2].parse::<u32>() {
-                        match crate::hidpp_transport::set_report_rate_hz_any(parts[1], hz) { Ok(true)=>"ok\n".to_string(), Ok(false)=>"error: not supported\n".to_string(), Err(e)=>format!("error: {e}\n") }
-                    } else { "error: invalid hz\n".to_string() }
-                }
-                c if c.starts_with("set-rate ") => {
-                    let parts: Vec<&str> = c.split_whitespace().collect();
-                    if parts.len() != 3 { "error: usage set-rate <hidraw_path> <ms>\n".to_string() }
-                    else if let Ok(ms) = parts[2].parse::<u8>() {
-                        match crate::hidpp_transport::set_report_rate_ms_any(parts[1], ms) { Ok(true)=>"ok\n".to_string(), Ok(false)=>"error: not supported\n".to_string(), Err(e)=>format!("error: {e}\n") }
-                    } else { "error: invalid ms\n".to_string() }
-                }
-                c if c.starts_with("battery ") => {
-                    let parts: Vec<&str> = c.split_whitespace().collect();
-                    if parts.len() != 2 { "error: usage battery <hidraw_path>\n".to_string() }
-                    else {
-                        match crate::hidpp_transport::query_battery_any(parts[1]) {
-                            Ok(Some((level,status))) => format!("level={} status={}\n", level, status),
-                            Ok(None) => "none\n".to_string(),
-                            Err(e) => format!("error: {e}\n"),
-                        }
-                    }
-                }
-                _ => "error: unknown command\n".to_string(),
-            };
-            let _ = stream.write_all(resp.as_bytes());
-            }));
-        }
-    });
-    Ok(())
-}
+    pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    pub static RELOAD: AtomicBool = AtomicBool::new(false);
+    pub static DUMP_LATENCY: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_os = "linux")]
-fn sysfs_input_attr(event_path: &std::path::Path, attr: &str) -> Option<String> {
-    let name = event_path.file_name()?.to_str()?;
-    let p = std::path::PathBuf::from(format!("/sys/class/input/{}/device/{}", name, attr));
-    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-#[cfg(target_os = "linux")]
-fn scan_mouse_devices() -> Vec<(String, evdev::Device)> {
-    scan_mouse_devices_filtered(&std::collections::HashSet::new())
-}
-
-#[cfg(target_os = "linux")]
-fn scan_mouse_devices_filtered(skip_paths: &std::collections::HashSet<String>) -> Vec<(String, evdev::Device)> {
-    use evdev::{Device, RelativeAxisType, Key};
-    struct Cand { label: String, key: String, name: String, score: i32, dev: Device }
-    let mut cands: Vec<Cand> = Vec::new();
-    let Ok(rd) = std::fs::read_dir("/dev/input") else { return Vec::new(); };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.file_name().and_then(|s| s.to_str()).map(|s| s.starts_with("event")).unwrap_or(false) {
-            continue;
-        }
-        if skip_paths.contains(&path.display().to_string()) { continue; }
-        if let Ok(dev) = Device::open(&path) {
-            let supported = dev.supported_relative_axes();
-            let has_rel = supported.map(|a| a.contains(RelativeAxisType::REL_X) && a.contains(RelativeAxisType::REL_Y)).unwrap_or(false);
-            if !has_rel { continue; }
-            let name = dev.name().unwrap_or("?").to_string();
-            if name.contains("RawAccel Virtual Mouse") { continue; }
-            let keys = dev.supported_keys();
-            let has_btn_left = keys.map(|k| k.contains(Key::BTN_LEFT)).unwrap_or(false);
-            let has_mouse_btn = keys.map(|k| k.contains(Key::BTN_LEFT) || k.contains(Key::BTN_RIGHT) || k.contains(Key::BTN_MIDDLE)).unwrap_or(false);
-            let key_count = keys.map(|k| k.iter().count()).unwrap_or(0);
-            // Skip keyboard-like devices that also expose relative axes unexpectedly
-            if !has_mouse_btn && key_count > 20 { continue; }
-            let phys = sysfs_input_attr(&path, "phys").unwrap_or_else(|| format!("nophys:{}", path.display()));
-            let uniq = sysfs_input_attr(&path, "uniq").unwrap_or_default();
-            let key = if uniq.is_empty() { phys.clone() } else { format!("{}|{}", phys, uniq) };
-            let mut score = 0i32;
-            if has_btn_left { score += 100; }
-            if has_mouse_btn { score += 20; }
-            let lname = name.to_lowercase();
-            if lname.contains("mouse") { score += 50; }
-            if lname.contains("keyboard") { score -= 50; }
-            if lname.contains("touchpad") { score -= 20; }
-            let label = format!("{} ({}) [{}]", path.display(), name, key);
-            cands.push(Cand { label, key, name, score, dev });
+    extern "C" fn signal_handler(sig: libc::c_int) {
+        match sig {
+            libc::SIGINT | libc::SIGTERM => SHUTDOWN.store(true, Ordering::Relaxed),
+            libc::SIGHUP => RELOAD.store(true, Ordering::Relaxed),
+            libc::SIGUSR1 => DUMP_LATENCY.store(true, Ordering::Relaxed),
+            _ => {}
         }
     }
 
-    // Dedupe by phys/uniq: keep highest-score candidate per physical device.
-    cands.sort_by(|a,b| b.score.cmp(&a.score).then(a.label.cmp(&b.label)));
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut devices: Vec<(String, Device)> = Vec::new();
-    for mut c in cands {
-        if !seen.insert(c.key.clone()) {
-            eprintln!("skipping duplicate mouse node (same phys/uniq): {} [{}]", c.label, c.key);
-            continue;
+    pub fn install_signal_handlers() {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = signal_handler as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = libc::SA_RESTART;
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1] {
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
         }
-        println!("grabbing mouse: {} score={} key={}", c.label, c.score, c.key);
-        if c.dev.grab().is_ok() {
-            devices.push((c.label, c.dev));
+    }
+
+    struct FdGuard(i32);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+
+    fn epoll_add(epfd: i32, fd: i32, token: u64) -> std::io::Result<()> {
+        let mut ev = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: token,
+        };
+        let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
         } else {
-            eprintln!("grab failed, skipping: {} ({})", c.label, c.name);
+            Ok(())
         }
     }
-    devices
-}
 
-fn select_profile_for_device<'a>(cfg: &'a AppConfig, device_name: &str) -> &'a DeviceProfile {
-    if let Some(p) = cfg.profiles.iter().find(|p| !p.device_id.is_empty() && device_name.contains(&p.device_id)) {
-        return p;
+    fn epoll_del(epfd: i32, fd: i32) {
+        unsafe {
+            let _ = libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+        }
     }
-    if let Some(p) = cfg.profiles.iter().find(|p| !p.name.is_empty() && p.name != "default" && device_name.to_lowercase().contains(&p.name.to_lowercase())) {
-        return p;
+
+    fn drain_inotify(fd: i32) {
+        if fd < 0 {
+            return;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
     }
-    cfg.active_profile().unwrap_or(&cfg.profiles[0])
+
+    fn remove_device(
+        devices: &mut HashMap<i32, DeviceState>,
+        epfd: i32,
+        fd: i32,
+        reason: &str,
+    ) {
+        epoll_del(epfd, fd);
+        if let Some(state) = devices.remove(&fd) {
+            log_msg(format!(
+                "released {} ({}) [{}]: {}",
+                state.name, state.path, state.device_id, reason
+            ));
+            drop(state);
+        }
+    }
+
+    fn neutral_for(dev: &DeviceState) -> DeviceProfile {
+        neutral_profile(&dev.profile.dev_cfg)
+    }
+
+    /// Attach any newly eligible mouse candidates.  Honours `use_raw_input`,
+    /// `disable`, duplicate device_id/path guard and the reopen deny backoff.
+    fn scan_and_attach(
+        epfd: i32,
+        devices: &mut HashMap<i32, DeviceState>,
+        cfg: &AppConfig,
+        app: &str,
+        deny_path: &mut HashMap<String, Instant>,
+        deny_id: &mut HashMap<String, Instant>,
+    ) -> usize {
+        let now = Instant::now();
+        deny_path.retain(|_, until| *until > now);
+        deny_id.retain(|_, until| *until > now);
+        if !cfg.use_raw_input {
+            return 0;
+        }
+        let (mut existing_paths, mut existing_ids) = open_sets(devices);
+        let mut added = 0usize;
+        for cand in scan_mouse_candidates() {
+            if existing_paths.contains(&cand.open_path)
+                || existing_paths.contains(&cand.display_path)
+                || (!cand.device_id.is_empty() && existing_ids.contains(&cand.device_id))
+            {
+                continue;
+            }
+            if deny_path.contains_key(&cand.open_path)
+                || deny_path.contains_key(&cand.display_path)
+                || deny_id.contains_key(&cand.device_id)
+            {
+                continue;
+            }
+            match DeviceState::attach(&cand, cfg, app) {
+                Ok(Some(state)) => {
+                    let fd = state.fd();
+                    match epoll_add(epfd, fd, fd as u64) {
+                        Ok(()) => {
+                            log_msg(format!(
+                                "grabbed {} ({}) [{}] profile={} dpi_factor={:.4}",
+                                state.name,
+                                state.path,
+                                state.device_id,
+                                state.profile_name,
+                                state.profile.dev_cfg.dpi_factor()
+                            ));
+                            existing_paths.insert(state.open_path.clone());
+                            existing_paths.insert(state.path.clone());
+                            existing_ids.insert(state.device_id.clone());
+                            devices.insert(fd, state);
+                            added += 1;
+                        }
+                        Err(e) => {
+                            log_err(format!(
+                                "epoll_ctl(add) failed for {}: {e}",
+                                cand.open_path
+                            ));
+                            let until = Instant::now() + Duration::from_secs(5);
+                            deny_path.insert(cand.open_path.clone(), until);
+                            deny_id.insert(cand.device_id.clone(), until);
+                            drop(state);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log_err(format!(
+                        "device setup failed for {} ({}): {e}",
+                        cand.display_path, cand.device_id
+                    ));
+                    let until = Instant::now() + Duration::from_secs(5);
+                    deny_path.insert(cand.open_path.clone(), until);
+                    deny_path.insert(cand.display_path.clone(), until);
+                    if !cand.device_id.is_empty() {
+                        deny_id.insert(cand.device_id.clone(), until);
+                    }
+                }
+            }
+        }
+        added
+    }
+
+    /// Apply a new config / focused app to all open devices in place.
+    /// Disabled devices (or all devices when raw input is off) are released
+    /// immediately; no grab is dropped for plain profile edits.
+    fn apply_live(
+        epfd: i32,
+        devices: &mut HashMap<i32, DeviceState>,
+        cfg: &AppConfig,
+        app: &str,
+    ) -> usize {
+        let mut to_release: Vec<(i32, &'static str)> = Vec::new();
+        for (&fd, dev) in devices.iter_mut() {
+            if !cfg.use_raw_input {
+                to_release.push((fd, "raw input disabled"));
+                continue;
+            }
+            match find_profile(cfg, &dev.device_id, app) {
+                Some(prof) if prof.dev_cfg.disable => {
+                    to_release.push((fd, "profile disabled"));
+                }
+                Some(prof) => {
+                    dev.apply_profile(prof);
+                }
+                None => {
+                    let np = neutral_for(dev);
+                    dev.apply_profile(&np);
+                }
+            }
+        }
+        let mut removed = 0usize;
+        for (fd, reason) in to_release {
+            remove_device(devices, epfd, fd, reason);
+            removed += 1;
+        }
+        removed
+    }
+
+    fn dump_latency(devices: &HashMap<i32, DeviceState>) {
+        if devices.is_empty() {
+            log_msg("latency: no devices");
+            return;
+        }
+        let mut fds: Vec<i32> = devices.keys().copied().collect();
+        fds.sort_unstable();
+        for fd in fds {
+            if let Some(dev) = devices.get(&fd) {
+                let s = dev.latency.snapshot();
+                log_msg(format!(
+                    "latency {} [{}]: samples={} avg={:.2}us p50={:.2}us p95={:.2}us p99={:.2}us max={:.2}us",
+                    dev.name,
+                    dev.device_id,
+                    s.count,
+                    s.avg_us(),
+                    s.percentile(50.0),
+                    s.percentile(95.0),
+                    s.percentile(99.0),
+                    s.max_us
+                ));
+            }
+        }
+    }
+
+    pub fn run(shared: Arc<Mutex<Shared>>, config_path: &Path) -> Result<()> {
+        let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if epfd < 0 {
+            bail!("epoll_create1 failed: {}", std::io::Error::last_os_error());
+        }
+        let _epfd_guard = FdGuard(epfd);
+
+        const INOTIFY_TOKEN: u64 = u64::MAX - 1;
+        let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        let _inotify_guard = FdGuard(inotify_fd);
+        if inotify_fd >= 0 {
+            let cpath = std::ffi::CString::new("/dev/input").unwrap();
+            let wd = unsafe {
+                libc::inotify_add_watch(
+                    inotify_fd,
+                    cpath.as_ptr(),
+                    libc::IN_CREATE
+                        | libc::IN_DELETE
+                        | libc::IN_ATTRIB
+                        | libc::IN_MOVED_TO
+                        | libc::IN_MOVED_FROM,
+                )
+            };
+            if wd >= 0 {
+                if let Err(e) = epoll_add(epfd, inotify_fd, INOTIFY_TOKEN) {
+                    log_err(format!("epoll add inotify failed: {e}"));
+                }
+            } else {
+                log_err(format!(
+                    "inotify_add_watch(/dev/input) failed: {} — using periodic rescan only",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        } else {
+            log_err("inotify_init1 failed — using periodic rescan only");
+        }
+
+        let (mut current_cfg, mut current_app, mut last_cfg_gen, mut last_app_gen, mut last_lat_reset) = {
+            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                s.cfg.clone(),
+                s.current_app.clone(),
+                s.config_generation,
+                s.app_generation,
+                s.latency_reset_generation,
+            )
+        };
+
+        let mut devices: HashMap<i32, DeviceState> = HashMap::new();
+        let mut deny_path: HashMap<String, Instant> = HashMap::new();
+        let mut deny_id: HashMap<String, Instant> = HashMap::new();
+        let mut scratch_in = Vec::with_capacity(256);
+        let mut scratch_out = Vec::with_capacity(64);
+
+        let mut publish_now = true;
+        let mut last_publish = Instant::now() - Duration::from_secs(1);
+        let mut last_scan = Instant::now() - Duration::from_secs(10);
+        let mut rescan_now = true;
+        let mut pending_hotplug: Option<Instant> = None;
+        let mut pending_app_change: Option<Instant> = None;
+
+        loop {
+            if SHUTDOWN.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Wait for device events / inotify with a short timeout that also
+            // drives config checks, publishing and periodic rescans.
+            let mut events_buf = [libc::epoll_event { events: 0, u64: 0 }; 64];
+            let n = unsafe {
+                libc::epoll_wait(epfd, events_buf.as_mut_ptr(), events_buf.len() as i32, 100)
+            };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    log_err(format!("epoll_wait: {e}"));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            } else {
+                let mut dead: Vec<i32> = Vec::new();
+                for ev in events_buf.iter().take(n as usize) {
+                    if ev.u64 == INOTIFY_TOKEN {
+                        drain_inotify(inotify_fd);
+                        if pending_hotplug.is_none() {
+                            pending_hotplug = Some(Instant::now());
+                        }
+                        continue;
+                    }
+                    let fd = ev.u64 as i32;
+                    let mut hup = (ev.events & (libc::EPOLLHUP | libc::EPOLLERR) as u32) != 0;
+                    if let Some(dev) = devices.get_mut(&fd) {
+                        match dev.process_events(&mut scratch_in, &mut scratch_out) {
+                            ProcessResult::Ok => {}
+                            ProcessResult::Disconnected => hup = true,
+                        }
+                    }
+                    if hup {
+                        dead.push(fd);
+                    }
+                }
+                for fd in dead {
+                    if let Some(state) = devices.get(&fd) {
+                        let until = Instant::now() + Duration::from_secs(3);
+                        deny_path.insert(state.open_path.clone(), until);
+                        deny_path.insert(state.path.clone(), until);
+                        if !state.device_id.is_empty() {
+                            deny_id.insert(state.device_id.clone(), until);
+                        }
+                    }
+                    remove_device(&mut devices, epfd, fd, "disconnected");
+                    publish_now = true;
+                }
+                if n > 0 {
+                    // Device processing is done; refresh periodically below.
+                }
+            }
+
+            // Async-signal-safe signal flags.
+            if RELOAD.swap(false, Ordering::Relaxed) {
+                match load_config(config_path) {
+                    Ok(cfg) => {
+                        let mtime = std::fs::metadata(config_path)
+                            .and_then(|m| m.modified())
+                            .ok();
+                        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        s.install_config(cfg, mtime);
+                        log_msg("config reloaded (SIGHUP)");
+                    }
+                    Err(e) => {
+                        log_err(format!("config reload failed: {e}"));
+                    }
+                }
+            }
+            if DUMP_LATENCY.swap(false, Ordering::Relaxed) {
+                dump_latency(&devices);
+            }
+
+            // Snapshot generation counters and (if changed) the new config/app.
+            let update = {
+                let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if s.config_generation != last_cfg_gen
+                    || s.app_generation != last_app_gen
+                    || s.latency_reset_generation != last_lat_reset
+                {
+                    Some((
+                        s.config_generation,
+                        s.app_generation,
+                        s.latency_reset_generation,
+                        s.cfg.clone(),
+                        s.current_app.clone(),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((cfg_gen, app_gen, lat_gen, cfg, app)) = update {
+                if lat_gen != last_lat_reset {
+                    for dev in devices.values_mut() {
+                        dev.latency.reset();
+                    }
+                    last_lat_reset = lat_gen;
+                    publish_now = true;
+                }
+                if cfg_gen != last_cfg_gen {
+                    // Config change (reload/push/active profile): apply live.
+                    let removed = apply_live(epfd, &mut devices, &cfg, &app);
+                    log_msg(format!(
+                        "config applied (profile={}, raw_input={}, devices={}, released={})",
+                        cfg.active_profile,
+                        cfg.use_raw_input,
+                        devices.len(),
+                        removed
+                    ));
+                    current_cfg = cfg;
+                    current_app = app;
+                    last_cfg_gen = cfg_gen;
+                    last_app_gen = app_gen;
+                    pending_app_change = None;
+                    rescan_now = true;
+                    publish_now = true;
+                } else if app_gen != last_app_gen {
+                    // Debounce focus flapping: remember first change, apply the
+                    // latest focused app after a 200 ms window (C++
+                    // kActiveAppDebounceNs).
+                    pending_app_change.get_or_insert_with(Instant::now);
+                }
+            }
+
+            // Delayed focus application.
+            let app_pending_due = pending_app_change
+                .map(|t| t.elapsed() >= APP_DEBOUNCE)
+                .unwrap_or(false);
+            if app_pending_due {
+                let (app_gen, cfg, app) = {
+                    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    (s.app_generation, s.cfg.clone(), s.current_app.clone())
+                };
+                if app_gen != last_app_gen {
+                    let removed = apply_live(epfd, &mut devices, &cfg, &app);
+                    log_msg(format!(
+                        "active app applied: {:?} (profile={}, released={})",
+                        app, cfg.active_profile, removed
+                    ));
+                    current_cfg = cfg;
+                    current_app = app;
+                    last_app_gen = app_gen;
+                    rescan_now = true;
+                    publish_now = true;
+                }
+                pending_app_change = None;
+            }
+
+            // Hot-plug / self-heal rescan.
+            let now = Instant::now();
+            let inotify_due = pending_hotplug
+                .map(|t| now.duration_since(t) >= Duration::from_millis(80))
+                .unwrap_or(false);
+            let periodic_due = now.duration_since(last_scan)
+                >= if devices.is_empty() {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(2)
+                };
+            if rescan_now || inotify_due || periodic_due {
+                let added = scan_and_attach(
+                    epfd,
+                    &mut devices,
+                    &current_cfg,
+                    &current_app,
+                    &mut deny_path,
+                    &mut deny_id,
+                );
+                if added > 0 {
+                    publish_now = true;
+                }
+                pending_hotplug = None;
+                rescan_now = false;
+                last_scan = Instant::now();
+            }
+
+            // Publish snapshots for IPC status/telemetry at most 10 Hz, or
+            // immediately after topology/config/latency-reset changes.
+            if publish_now || last_publish.elapsed() >= Duration::from_millis(100) {
+                let mut snaps: Vec<_> = devices.values().map(|d| d.snapshot()).collect();
+                snaps.sort_by(|a, b| {
+                    a.path
+                        .cmp(&b.path)
+                        .then_with(|| a.device_id.cmp(&b.device_id))
+                });
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                s.devices = snaps;
+                s.running = true;
+                last_publish = Instant::now();
+                publish_now = false;
+            }
+        }
+
+        // Shutdown: release grabs and destroy virtual devices.
+        let fds: Vec<i32> = devices.keys().copied().collect();
+        for fd in fds {
+            epoll_del(epfd, fd);
+            if let Some(state) = devices.remove(&fd) {
+                log_msg(format!("releasing {} on shutdown", state.name));
+                drop(state);
+            }
+        }
+        log_msg("daemon stopped");
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux(shared: Arc<Mutex<Shared>>) -> Result<()> {
-    use evdev::{InputEventKind, RelativeAxisType, Synchronization};
-    use std::os::fd::AsRawFd;
-    use std::time::Instant;
+use std::path::Path;
 
-    unsafe {
-        // Ensure clean exit on SIGINT/SIGTERM so grabbed devices are released.
-        unsafe extern "C" fn handler(_: libc::c_int) { std::process::exit(0); }
-        libc::signal(libc::SIGINT, handler as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
-    }
+#[cfg(target_os = "linux")]
+use linux_loop::install_signal_handlers;
 
-    let mut devices = scan_mouse_devices();
-    while devices.is_empty() {
-        eprintln!("no mouse devices found, waiting for device...");
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        devices = scan_mouse_devices();
-    }
-    {
-        let mut s = shared.lock().unwrap();
-        s.grabbed_devices = devices.iter().map(|(n,_)| n.clone()).collect();
-    }
-
-    let mut builder = evdev::uinput::VirtualDeviceBuilder::new()?.name("RawAccel Virtual Mouse");
-    if let Some(keys) = devices[0].1.supported_keys() { builder = builder.with_keys(keys)?; }
-    if let Some(rel) = devices[0].1.supported_relative_axes() { builder = builder.with_relative_axes(rel)?; }
-    let mut vdev = builder.build()?;
-
-    println!("virtual device created, processing events...");
-
-    let initial_profile = {
-        let s = shared.lock().unwrap();
-        let dev_name = devices.first().map(|(n, _)| n.as_str()).unwrap_or("");
-        select_profile_for_device(&s.cfg, dev_name).clone()
-    };
-    let mut current_profile_name = initial_profile.name.clone();
-    let mut raw_passthrough = initial_profile.prof.raw_passthrough;
-    let mut current_dev_cfg = initial_profile.dev_cfg.clone();
-    let mut modifier = Modifier::new_with_dpi(&initial_profile.prof, current_dev_cfg.dpi_factor());
-
-    let mut dx: f64 = 0.0;
-    let mut dy: f64 = 0.0;
-    let mut rem_x: f64 = 0.0;
-    let mut rem_y: f64 = 0.0;
-    let mut last_ts_ms: Option<f64> = None;
-    let mut last_inst = Instant::now();
-
-    let mut last_reload_check = Instant::now();
-    let mut last_hotplug_check = Instant::now();
-    let debug_latency = std::env::var("RAWACCEL_DEBUG_LATENCY").ok().as_deref() == Some("1");
-    let mut stat_reports: u64 = 0;
-    let mut stat_proc_ns: u128 = 0;
-    let mut stat_last = Instant::now();
-
-    // epoll for low-latency multi-device reads + periodic reload without mouse movement
-    let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-    if epfd < 0 { anyhow::bail!("epoll_create1 failed"); }
-
-    fn rebuild_epoll(epfd: i32, devices: &mut [(String, evdev::Device)]) {
-        // best effort: remove not tracked; easiest is to re-add all current fds
-        for (_name, dev) in devices.iter_mut() {
-            let fd = dev.as_raw_fd();
-            // nonblocking so fetch_events drains without blocking
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 { let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK); }
-            }
-            let mut ev = libc::epoll_event { events: (libc::EPOLLIN as u32), u64: fd as u64 };
-            let _ = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) };
-        }
-    }
-    rebuild_epoll(epfd, &mut devices);
-    {
-        let mut s = shared.lock().unwrap();
-        s.grabbed_devices = devices.iter().map(|(n,_)| n.clone()).collect();
-    }
-
-    loop {
-        let mut events_buf: [libc::epoll_event; 32] = unsafe { std::mem::zeroed() };
-        let n = unsafe { libc::epoll_wait(epfd, events_buf.as_mut_ptr(), events_buf.len() as i32, 250) };
-        let _ = n; // we read from all ready devices below; timeout also drives reload/hotplug
-
-        // periodic config reload (mtime) + profile switch
-        if last_reload_check.elapsed() >= std::time::Duration::from_millis(500) {
-            last_reload_check = Instant::now();
-            let mut s = shared.lock().unwrap();
-            // Keep the status view in sync with the devices currently grabbed by this loop.
-            // (load_shared / the IPC "reload" handler start with an empty list.)
-            s.grabbed_devices = devices.iter().map(|(n, _)| n.clone()).collect();
-            let mut needs_rebuild = s.dirty;
-            if s.dirty { s.dirty = false; }
-            let new_mtime = std::fs::metadata(&s.config_path).and_then(|m| m.modified()).ok();
-            if new_mtime != s.mtime {
-                let p = s.config_path.clone();
-                if let Ok(ns) = load_shared(p) {
-                    *s = ns;
-                    s.grabbed_devices = devices.iter().map(|(n, _)| n.clone()).collect();
-                    needs_rebuild = true;
-                    println!("config reloaded");
-                }
-            }
-            let dev_name = devices.first().map(|(n, _)| n.as_str()).unwrap_or("");
-            if !s.cfg.profiles.is_empty() {
-                let prof = select_profile_for_device(&s.cfg, dev_name);
-                if needs_rebuild || prof.name != current_profile_name {
-                    let same_profile = prof.name == current_profile_name;
-                    current_dev_cfg = prof.dev_cfg.clone();
-                    if same_profile {
-                        // Live edits to the active profile keep EMA/smoother
-                        // history, matching original `Modifier::reconfigure`.
-                        modifier.reconfigure(&prof.prof);
-                        modifier.set_dpi_factor(current_dev_cfg.dpi_factor());
-                    } else {
-                        modifier = Modifier::new_with_dpi(&prof.prof, current_dev_cfg.dpi_factor());
-                    }
-                    raw_passthrough = prof.prof.raw_passthrough;
-                    current_profile_name = prof.name.clone();
-                    rem_x = 0.0; rem_y = 0.0;
-                    println!(
-                        "profile applied: {} (dpi_factor={:.4}, time={}..{}ms)",
-                        current_profile_name,
-                        current_dev_cfg.dpi_factor(),
-                        current_dev_cfg.time_policy().min_time,
-                        current_dev_cfg.time_policy().max_time
-                    );
-                }
-            }
-        }
-
-        // hotplug rescan (empty or new device appeared)
-        if last_hotplug_check.elapsed() >= std::time::Duration::from_secs(2) {
-            last_hotplug_check = Instant::now();
-            let existing_paths: std::collections::HashSet<String> = devices.iter()
-                .map(|(l,_)| l.split(" (").next().unwrap_or("").to_string())
-                .collect();
-            let found = scan_mouse_devices_filtered(&existing_paths);
-            if !found.is_empty() {
-                for (label, mut dev) in found {
-                    let fd = dev.as_raw_fd();
-                    unsafe {
-                        let flags = libc::fcntl(fd, libc::F_GETFL);
-                        if flags >= 0 { let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK); }
-                        let mut ev = libc::epoll_event { events: (libc::EPOLLIN as u32), u64: fd as u64 };
-                        let _ = libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev);
-                    }
-                    devices.push((label, dev));
-                }
-                let mut s = shared.lock().unwrap();
-                s.grabbed_devices = devices.iter().map(|(n,_)| n.clone()).collect();
-                let dev_name = devices.first().map(|(n, _)| n.as_str()).unwrap_or("");
-                let prof = select_profile_for_device(&s.cfg, dev_name);
-                let same_profile = prof.name == current_profile_name;
-                current_dev_cfg = prof.dev_cfg.clone();
-                if same_profile {
-                    modifier.reconfigure(&prof.prof);
-                    modifier.set_dpi_factor(current_dev_cfg.dpi_factor());
-                } else {
-                    modifier = Modifier::new_with_dpi(&prof.prof, current_dev_cfg.dpi_factor());
-                }
-                raw_passthrough = prof.prof.raw_passthrough;
-                current_profile_name = prof.name.clone();
-                rem_x = 0.0; rem_y = 0.0;
-                println!("hotplug: devices updated, profile {}", current_profile_name);
-            } else if devices.is_empty() {
-                // nothing found, keep waiting
-            }
-        }
-
-        let mut dead_indices: Vec<usize> = Vec::new();
-        for (idx, (_name, dev)) in devices.iter_mut().enumerate() {
-            // Drain all pending events (nonblocking, no heap allocation)
-            loop {
-                let mut got_any = false;
-                let fetched = match dev.fetch_events() {
-                    Ok(ev) => ev,
-                    Err(e) => {
-                        let code = e.raw_os_error();
-                        if code == Some(19) { dead_indices.push(idx); }
-                        // EAGAIN/EWOULDBLOCK = no more events now
-                        break;
-                    }
-                };
-                for ev in fetched {
-                    got_any = true;
-                    match ev.kind() {
-                        InputEventKind::RelAxis(RelativeAxisType::REL_X) => { dx += ev.value() as f64; }
-                        InputEventKind::RelAxis(RelativeAxisType::REL_Y) => { dy += ev.value() as f64; }
-                        InputEventKind::RelAxis(axis) => {
-                            let _ = vdev.emit(&[evdev::InputEvent::new(ev.event_type(), axis.0, ev.value())]);
-                        }
-                        InputEventKind::Key(key) => {
-                            let _ = vdev.emit(&[evdev::InputEvent::new(ev.event_type(), key.code(), ev.value())]);
-                        }
-                        InputEventKind::Synchronization(Synchronization::SYN_REPORT) => {
-                            let t0 = if debug_latency { Some(Instant::now()) } else { None };
-                            // Prefer evdev timestamp for accuracy; fallback to Instant.
-                            let ev_ts_ms = ev.timestamp().duration_since(std::time::SystemTime::UNIX_EPOCH).ok().map(|d| d.as_secs_f64() * 1000.0);
-                            let dt_ms_raw = if let Some(ts) = ev_ts_ms {
-                                let dt = if let Some(prev) = last_ts_ms { ts - prev } else { 1.0 };
-                                last_ts_ms = Some(ts);
-                                dt
-                            } else {
-                                let now = Instant::now();
-                                let v = (now - last_inst).as_secs_f64() * 1000.0;
-                                v
-                            };
-                            last_inst = Instant::now();
-                            // DeviceConfig mirrors original DeviceSetup: time is
-                            // clamped to the configured/rate-derived window, or
-                            // fixed to 1000/polling_rate when poll_time_lock is set.
-                            let dt_ms = current_dev_cfg.effective_time_ms(dt_ms_raw);
-                            let passthrough = raw_passthrough || current_dev_cfg.disable;
-                            if dx != 0.0 || dy != 0.0 {
-                                let mut out = if passthrough {
-                                    Vec2d::new(dx, dy)
-                                } else {
-                                    modifier.modify_with_dpi(
-                                        Vec2d::new(dx, dy),
-                                        dt_ms,
-                                        current_dev_cfg.dpi_factor(),
-                                    )
-                                };
-                                if !out.x.is_finite() || !out.y.is_finite() { out = Vec2d::new(dx, dy); }
-                                let (oxf, oyf) = if passthrough { (out.x, out.y) } else { (out.x + rem_x, out.y + rem_y) };
-                                let ox = oxf.trunc() as i32;
-                                let oy = oyf.trunc() as i32;
-                                rem_x = oxf - ox as f64;
-                                rem_y = oyf - oy as f64;
-                                // Safety clamp to avoid integer overflow / absurd jumps
-                                let ox = ox.clamp(-32767, 32767);
-                                let oy = oy.clamp(-32767, 32767);
-                                if ox != 0 {
-                                    let _ = vdev.emit(&[evdev::InputEvent::new(evdev::EventType::RELATIVE, RelativeAxisType::REL_X.0, ox)]);
-                                }
-                                if oy != 0 {
-                                    let _ = vdev.emit(&[evdev::InputEvent::new(evdev::EventType::RELATIVE, RelativeAxisType::REL_Y.0, oy)]);
-                                }
-                                dx = 0.0; dy = 0.0;
-                            }
-                            let _ = vdev.emit(&[evdev::InputEvent::new(evdev::EventType::SYNCHRONIZATION, 0, 0)]);
-                            if let Some(t0) = t0 {
-                                stat_reports += 1;
-                                stat_proc_ns += t0.elapsed().as_nanos();
-                                if stat_last.elapsed() >= std::time::Duration::from_secs(5) {
-                                    let avg_us = if stat_reports > 0 { (stat_proc_ns / stat_reports as u128) as f64 / 1000.0 } else { 0.0 };
-                                    eprintln!("[latency] reports={} avg_processing={:.2}us", stat_reports, avg_us);
-                                    stat_reports = 0; stat_proc_ns = 0; stat_last = Instant::now();
-                                }
-                            }
-                        }
-                        _ => {
-                            let _ = vdev.emit(&[evdev::InputEvent::new(ev.event_type(), ev.code(), ev.value())]);
-                        }
-                    }
-                }
-                if !got_any { break; }
-            }
-        }
-        if !dead_indices.is_empty() {
-            for idx in dead_indices.into_iter().rev() {
-                if idx < devices.len() {
-                    let fd = devices[idx].1.as_raw_fd();
-                    let mut ev = libc::epoll_event { events: 0, u64: 0 };
-                    let _ = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, &mut ev) };
-                    devices.remove(idx);
-                }
-            }
-            {
-                let mut s = shared.lock().unwrap();
-                s.grabbed_devices = devices.iter().map(|(n,_)| n.clone()).collect();
-            }
-            if devices.is_empty() {
-                println!("mouse device disconnected, waiting for hotplug...");
-            }
-        }
-    }
+#[cfg(target_os = "linux")]
+fn run_linux(shared: Arc<Mutex<Shared>>, config_path: &Path) -> Result<()> {
+    linux_loop::run(shared, config_path)
 }

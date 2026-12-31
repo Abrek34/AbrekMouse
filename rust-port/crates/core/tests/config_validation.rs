@@ -193,10 +193,15 @@ fn profile_validation_matches_original_rules() {
     assert!(validate_profile(&p).is_empty());
 
     let mut p = Profile::default();
+    // 0 is the "no output-DPI normalization" sentinel in the Linux port.
     p.output_dpi = 0.0;
-    assert!(has_error(&validate_profile(&p), "output DPI is 0"));
+    assert!(validate_profile(&p).is_empty());
     p.output_dpi = -1.0;
     assert!(has_error(&validate_profile(&p), "output DPI"));
+    p.output_dpi = 0.5;
+    assert!(has_error(&validate_profile(&p), "output DPI must be 0 or at least 1"));
+    p.output_dpi = 32001.0;
+    assert!(has_error(&validate_profile(&p), "output DPI must be at most 32000"));
     p.output_dpi = 1000.0;
     p.yx_output_dpi_ratio = 0.0;
     assert!(has_error(&validate_profile(&p), "Y/X output DPI ratio must be positive"));
@@ -368,10 +373,16 @@ fn lut_validation_constraints() {
 
     // Raw JSON validation reports invalid values before sanitize masks them.
     let mut value = serde_json::to_value(AppConfig::default()).unwrap();
-    value["profiles"][0]["prof"]["output_dpi"] = json!(0.0);
+    value["profiles"][0]["prof"]["output_dpi"] = json!(-5.0);
     let text = value.to_string();
     let errs = validate_config_json(&text).unwrap();
-    assert!(has_error(&errs, "output DPI is 0"));
+    assert!(has_error(&errs, "output DPI"));
+    let sanitized = app_config_from_json(&text).unwrap();
+    assert_eq!(sanitized.profiles[0].prof.output_dpi, 0.0);
+    value["profiles"][0]["prof"]["output_dpi"] = json!(0.5);
+    let text = value.to_string();
+    let errs = validate_config_json(&text).unwrap();
+    assert!(has_error(&errs, "output DPI"));
     let sanitized = app_config_from_json(&text).unwrap();
     assert_eq!(sanitized.profiles[0].prof.output_dpi, 1.0);
 }

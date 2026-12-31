@@ -1011,15 +1011,19 @@ impl Modifier {
         }
 
         // 5. Output DPI normalization and directional (negative-only) ratios.
-        // dpi_adjustment = (output_dpi / NORMALIZED_DPI) * (NORMALIZED_DPI / device_dpi)
-        let dpi_adjustment = self.output_dpi_adjustment_factor * dpi_factor;
-        in_vec.x *= dpi_adjustment;
-        in_vec.y *= dpi_adjustment * self.args.yx_output_dpi_ratio;
+        // `output_dpi == 0` is RawAccel Linux's "no output-DPI normalization"
+        // sentinel: skip the whole multiply so output stays 1:1 counts (not
+        // 1000x). Mirrors C++ `if (args.output_dpi > 0 && dpi_factor > 0)`.
+        if self.args.output_dpi > 0.0 && dpi_factor > 0.0 {
+            let dpi_adjustment = self.output_dpi_adjustment_factor * dpi_factor;
+            in_vec.x *= dpi_adjustment;
+            in_vec.y *= dpi_adjustment * self.args.yx_output_dpi_ratio;
+        }
 
-        if self.flags.apply_dir_mul_x && in_vec.x < 0.0 {
+        if self.flags.apply_dir_mul_x && self.args.lr_output_dpi_ratio > 0.0 && in_vec.x < 0.0 {
             in_vec.x *= self.args.lr_output_dpi_ratio;
         }
-        if self.flags.apply_dir_mul_y && in_vec.y < 0.0 {
+        if self.flags.apply_dir_mul_y && self.args.ud_output_dpi_ratio > 0.0 && in_vec.y < 0.0 {
             in_vec.y *= self.args.ud_output_dpi_ratio;
         }
 

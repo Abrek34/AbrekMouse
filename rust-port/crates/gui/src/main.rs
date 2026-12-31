@@ -5,51 +5,480 @@ use gtk4::{
 };
 use rawaccel_core::config::{
     find_config_path, load_config, save_config, validate_accel_args, AccelArgs, AccelMode,
-    AppConfig,
+    AppConfig, DeviceProfile, MAX_NAME_LEN, MAX_PROFILES, RAWACCEL_VERSION,
 };
 use rawaccel_core::presets;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::io::{BufReader, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
-fn save_config_maybe_pkexec(cfg: &AppConfig, path: &std::path::Path) -> Result<(), String> {
-    if path.starts_with("/etc") {
-        let tmp = format!("/tmp/rawaccel-settings-{}.json", std::process::id());
-        save_config(cfg, std::path::Path::new(&tmp)).map_err(|e| e.to_string())?;
-        let cmd = format!("install -Dm644 '{}' '{}'", tmp, path.display());
-        let out = std::process::Command::new("pkexec").arg("bash").arg("-lc").arg(&cmd).output().map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&tmp);
-        if out.status.success() { Ok(()) } else {
-            let mut s = String::new(); s.push_str(&String::from_utf8_lossy(&out.stdout)); s.push_str(&String::from_utf8_lossy(&out.stderr));
-            Err(s)
-        }
-    } else {
-        save_config(cfg, path).map_err(|e| e.to_string())
+/// Socket search order: explicit override, the secure daemon path, then the
+/// legacy Rust daemon paths during the transition.
+fn socket_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(p) = std::env::var("RAWACCEL_SOCKET") {
+        if !p.is_empty() { out.push(std::path::PathBuf::from(p)); }
     }
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        if !rt.is_empty() {
+            let p = std::path::PathBuf::from(&rt).join("rawaccel.sock");
+            if !out.contains(&p) { out.push(p); }
+        }
+    }
+    let p = std::path::PathBuf::from("/run/rawaccel.sock");
+    if !out.contains(&p) { out.push(p); }
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        if !rt.is_empty() {
+            let p = std::path::PathBuf::from(&rt).join("rawaccel-rust.sock");
+            if !out.contains(&p) { out.push(p); }
+        }
+    }
+    let p = std::path::PathBuf::from("/tmp/rawaccel-rust.sock");
+    if !out.contains(&p) { out.push(p); }
+    out
+}
+
+fn daemon_send_raw(request: &[u8], timeout: Duration) -> Result<String, String> {
+    let mut last = String::from("no socket candidates");
+    for p in socket_candidates() {
+        match UnixStream::connect(&p) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                stream.write_all(request).map_err(|e| format!("{}: write failed: {e}", p.display()))?;
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let mut out = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            out.extend_from_slice(&buf[..n]);
+                            if out.len() > 16 * 1024 * 1024 {
+                                return Err("daemon response exceeds 16 MB".into());
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(format!("{}: read failed: {e}", p.display())),
+                    }
+                }
+                return Ok(String::from_utf8_lossy(&out).trim_end().to_string());
+            }
+            Err(e) => last = format!("{}: {e}", p.display()),
+        }
+    }
+    Err(format!("socket: {last}"))
+}
+
+fn daemon_cmd_timeout(cmd: &str, timeout: Duration) -> Result<String, String> {
+    daemon_send_raw(format!("{cmd}\n").as_bytes(), timeout)
 }
 
 fn daemon_cmd(cmd: &str) -> Result<String, String> {
-    let candidates = [
-        std::env::var("XDG_RUNTIME_DIR").ok().map(|rt| std::path::PathBuf::from(rt).join("rawaccel-rust.sock")),
-        Some(std::path::PathBuf::from("/tmp/rawaccel-rust.sock")),
-    ];
-    let mut last_err = String::new();
-    for p in candidates.into_iter().flatten() {
-        match UnixStream::connect(&p) {
-            Ok(mut stream) => {
-                stream.write_all(format!("{cmd}\n").as_bytes()).map_err(|e| e.to_string())?;
-                let mut reader = BufReader::new(stream);
-                let mut out = String::new();
-                use std::io::Read;
-                reader.read_to_string(&mut out).map_err(|e| e.to_string())?;
-                return Ok(out.trim_end().to_string());
+    daemon_cmd_timeout(cmd, Duration::from_secs(20))
+}
+
+/// Run an IPC query on a helper thread and deliver the result back on the GTK
+/// main thread, so slow HID++ operations never freeze the window.
+fn spawn_daemon_cmd<F>(cmd: String, timeout: Duration, cb: F)
+where
+    F: FnOnce(Result<String, String>) + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    std::thread::spawn(move || {
+        let _ = tx.send(daemon_cmd_timeout(&cmd, timeout));
+    });
+    let cb = RefCell::new(Some(cb));
+    gtk4::glib::timeout_add_local(Duration::from_millis(40), move || {
+        match rx.try_recv() {
+            Ok(res) => {
+                if let Some(f) = cb.borrow_mut().take() { f(res); }
+                gtk4::glib::ControlFlow::Break
             }
-            Err(e) => last_err = format!("{}: {e}", p.display()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(f) = cb.borrow_mut().take() {
+                    f(Err("daemon istek iş parçacığı beklenmedik şekilde kapandı".into()));
+                }
+                gtk4::glib::ControlFlow::Break
+            }
+        }
+    });
+}
+
+/// Run a blocking non-GTK job (pkexec, file copy) on a worker thread and hand
+/// the resulting message string to the GTK main thread.
+fn spawn_worker_to_gtk<F, C>(work: F, cb: C)
+where
+    F: FnOnce() -> String + Send + 'static,
+    C: FnOnce(String) + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    let cb = RefCell::new(Some(cb));
+    gtk4::glib::timeout_add_local(Duration::from_millis(40), move || {
+        match rx.try_recv() {
+            Ok(msg) => {
+                if let Some(f) = cb.borrow_mut().take() { f(msg); }
+                gtk4::glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(f) = cb.borrow_mut().take() {
+                    f("İşlem beklenmedik şekilde kesildi.".into());
+                }
+                gtk4::glib::ControlFlow::Break
+            }
+        }
+    });
+}
+
+enum PushOutcome {
+    Applied,
+    Rejected(String),
+    Unreachable(String),
+}
+
+fn push_config_to_daemon(json: &str) -> PushOutcome {
+    let head = format!("set_config {}\n", json.len());
+    let mut req = Vec::with_capacity(head.len() + json.len());
+    req.extend_from_slice(head.as_bytes());
+    req.extend_from_slice(json.as_bytes());
+    match daemon_send_raw(&req, Duration::from_secs(5)) {
+        Ok(resp) => {
+            let t = resp.trim();
+            if t == "ok" || t.contains("\"ok\":true") || t.contains("\"ok\": true") {
+                PushOutcome::Applied
+            } else {
+                PushOutcome::Rejected(resp)
+            }
+        }
+        Err(e) => PushOutcome::Unreachable(e),
+    }
+}
+
+fn validate_or_err(cfg: &AppConfig) -> Result<(), String> {
+    let errors = rawaccel_core::config::validate_config(cfg);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Config doğrulanamadı ({} hata):\n- {}",
+            errors.len(),
+            errors.iter().take(10).cloned().collect::<Vec<_>>().join("\n- ")
+        ))
+    }
+}
+
+/// Refuse to overwrite a config file that changed on disk since it was loaded
+/// (C++ GUI stale-write guard).  A missing file or unavailable mtime is allowed.
+fn stale_config_check(
+    path: &std::path::Path,
+    loaded: &Rc<RefCell<Option<std::time::SystemTime>>>,
+) -> Result<(), String> {
+    let Some(prev) = *loaded.borrow() else { return Ok(()); };
+    let cur = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    match cur {
+        Some(now) if now != prev => Err(
+            "Config dosyası diskte değişti (başka bir araç tarafından yazılmış olabilir). Üzerine yazmak için önce Yükle'ye basın.".into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Write `cfg` to `path` as root via pkexec without interpolating any
+/// user-controlled value into a shell string: the paths travel as positional
+/// parameters of a fixed `sh -c` script, and the JSON is produced by the core
+/// `save_config` into a private 0700 directory first.
+fn save_config_via_pkexec(cfg: &AppConfig, path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("rawaccel-gui-{}-{stamp}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&dir).map_err(|e| format!("geçici klasör oluşturulamadı: {e}"))?;
+    let tmp = dir.join("settings.json");
+    let res = (|| -> Result<(), String> {
+        save_config(cfg, &tmp).map_err(|e| e.to_string())?;
+        let script = "install -Dm644 -o root -g root -- \"$1\" \"$2.rawaccel-new\" && mv -f -- \"$2.rawaccel-new\" \"$2\"";
+        let out = std::process::Command::new("pkexec")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("rawaccel-save")
+            .arg(&tmp)
+            .arg(path)
+            .output()
+            .map_err(|e| format!("pkexec çalıştırılamadı: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let mut s = String::new();
+            s.push_str(&String::from_utf8_lossy(&out.stdout));
+            s.push_str(&String::from_utf8_lossy(&out.stderr));
+            let t = s.trim();
+            Err(if t.is_empty() { format!("pkexec çıkış kodu: {:?}", out.status.code()) } else { t.to_string() })
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+/// Validate, then persist and live-apply.  Prefer the daemon's `set_config`
+/// RPC (the root daemon writes its own config file atomically and applies it
+/// immediately); fall back to a local write or pkexec when unreachable.
+fn save_config_secure(cfg: &AppConfig, path: &std::path::Path) -> Result<String, String> {
+    validate_or_err(cfg)?;
+    let json = rawaccel_core::config::app_config_to_json(cfg).map_err(|e| e.to_string())?;
+    match push_config_to_daemon(&json) {
+        PushOutcome::Applied => Ok("Kaydedildi ve daemon'a uygulandı.".into()),
+        PushOutcome::Rejected(msg) => Err(format!("Daemon config'i reddetti: {msg}")),
+        PushOutcome::Unreachable(err) => {
+            if path.starts_with("/etc") {
+                save_config_via_pkexec(cfg, path)?;
+                Ok(format!("Kaydedildi (pkexec). Daemon'a uygulanamadı: {err}"))
+            } else {
+                save_config(cfg, path).map_err(|e| e.to_string())?;
+                Ok(format!("Kaydedildi. Daemon'a uygulanamadı: {err}"))
+            }
         }
     }
-    Err(format!("socket: {last_err}"))
 }
+
+/// Parse an import payload (single profile object, {"profiles":[...]},
+/// JSON array, or export line-stream) and append the profiles to `cfg`.
+fn import_profiles_from_text(cfg: &mut AppConfig, content: &str) -> Result<usize, String> {
+    fn parse_frag(frag: &str) -> Result<DeviceProfile, String> {
+        // Embedded version stamp wins so legacy lookup+gain migration runs
+        // exactly once, matching the CLI import semantics.
+        let version = serde_json::from_str::<serde_json::Value>(frag)
+            .ok()
+            .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_string))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| RAWACCEL_VERSION.to_string());
+        let wrapper = format!("{{\"version\":{},\"profiles\":[{}]}}", serde_json::to_string(&version).unwrap_or_else(|_| format!("\"{RAWACCEL_VERSION}\"")), frag);
+        let mut parsed = rawaccel_core::config::app_config_from_json(&wrapper)
+            .map_err(|e| format!("Geçersiz profil JSON: {e}"))?;
+        if parsed.profiles.len() != 1 {
+            return Err("Geçersiz profil JSON: tam olarak bir profil bekleniyordu".into());
+        }
+        let mut dp = parsed.profiles.remove(0);
+        dp.sanitize();
+        if dp.name.is_empty() {
+            return Err("İçe aktarılan profilin adı yok — reddedildi.".into());
+        }
+        if dp.name.chars().count() > MAX_NAME_LEN {
+            return Err(format!("Profil adı çok uzun (en fazla {MAX_NAME_LEN} karakter)."));
+        }
+        Ok(dp)
+    }
+    let mut frags: Vec<String> = Vec::new();
+    match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(serde_json::Value::Object(map)) => {
+            if let Some(profiles) = map.get("profiles") {
+                let arr = profiles.as_array().ok_or_else(|| "'profiles' bir dizi olmalı".to_string())?;
+                for v in arr {
+                    frags.push(serde_json::to_string(v).map_err(|e| e.to_string())?);
+                }
+            } else {
+                frags.push(content.to_string());
+            }
+        }
+        Ok(serde_json::Value::Array(arr)) => {
+            if !arr.iter().all(|v| v.is_object()) {
+                return Err("Dizideki tüm girdiler profil nesnesi olmalı".into());
+            }
+            for v in &arr {
+                frags.push(serde_json::to_string(v).map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(_) => return Err("Beklenen biçim: profil nesnesi, {\"profiles\":[...]} veya satır akışı".into()),
+        Err(_) => {
+            for line in content.lines() {
+                let t = line.trim();
+                if t.is_empty() { continue; }
+                match serde_json::from_str::<serde_json::Value>(t) {
+                    Ok(serde_json::Value::Object(_)) => frags.push(t.to_string()),
+                    _ => return Err(format!("Satır akışında geçersiz JSON: {t}")),
+                }
+            }
+        }
+    }
+    if frags.is_empty() {
+        return Err("Dosyada profil bulunamadı".into());
+    }
+    let mut batch = Vec::new();
+    for fr in &frags {
+        let dp = parse_frag(fr)?;
+        if cfg.profiles.iter().any(|p| p.name == dp.name) {
+            return Err(format!("'{}' profili zaten var. Önce silin veya JSON içindeki adı değiştirin.", dp.name));
+        }
+        if batch.iter().any(|p: &DeviceProfile| p.name == dp.name) {
+            return Err(format!("İçe aktarma dosyasında yinelenen profil: {}", dp.name));
+        }
+        batch.push(dp);
+    }
+    if cfg.profiles.len() + batch.len() > MAX_PROFILES {
+        return Err(format!("Profil sınırı aşılıyor (en fazla {MAX_PROFILES})."));
+    }
+    let n = batch.len();
+    for dp in batch {
+        cfg.profiles.push(dp);
+    }
+    if !cfg.profiles.iter().any(|p| p.name == cfg.active_profile) {
+        if let Some(first) = cfg.profiles.first() {
+            cfg.active_profile = first.name.clone();
+        }
+    }
+    Ok(n)
+}
+
+// ── KDE double acceleration detection ───────────────────────────────────────
+fn is_kde_session() -> bool {
+    for k in ["XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"] {
+        if let Ok(v) = std::env::var(k) {
+            let l = v.to_ascii_lowercase();
+            if l.contains("kde") || l.contains("plasma") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn kde_kwinrc_path() -> Option<std::path::PathBuf> {
+    if let Ok(cfg) = std::env::var("XDG_CONFIG_HOME") {
+        if !cfg.is_empty() {
+            return Some(std::path::PathBuf::from(cfg).join("kwinrc"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| std::path::PathBuf::from(h).join(".config/kwinrc"))
+}
+
+/// 0 = flat/disabled (good), 1 = acceleration enabled (warn), -1 = unknown.
+fn kde_libinput_accel_state() -> i32 {
+    let Some(p) = kde_kwinrc_path() else { return -1 };
+    let Ok(text) = std::fs::read_to_string(p) else { return -1 };
+    let mut in_libinput = false;
+    let mut result = -1;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_libinput = line.starts_with("[Libinput]");
+            continue;
+        }
+        if !in_libinput {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("PointerAccelerationProfile=") {
+            result = if v.trim() == "1" { 0 } else { 1 };
+        } else if let Some(v) = line.strip_prefix("PointerAcceleration=") {
+            if let Ok(f) = v.trim().parse::<f64>() {
+                if f.abs() > 1e-9 && result != 0 {
+                    result = 1;
+                }
+            }
+        }
+    }
+    result
+}
+
+fn run_first_program(candidates: &[(&str, Vec<String>)]) -> bool {
+    for (prog, args) in candidates {
+        if let Ok(status) = std::process::Command::new(prog).args(args).status() {
+            if status.success() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn kwrite_args(key: &str, val: &str) -> Vec<String> {
+    vec![
+        "--file".into(), "kwinrc".into(), "--group".into(), "Libinput".into(),
+        "--key".into(), key.into(), val.into(),
+    ]
+}
+
+fn kde_apply_flat_accel() -> bool {
+    let ok = run_first_program(&[
+        ("kwriteconfig6", kwrite_args("PointerAccelerationProfile", "1")),
+        ("kwriteconfig5", kwrite_args("PointerAccelerationProfile", "1")),
+    ]);
+    if !ok {
+        return false;
+    }
+    let _ = run_first_program(&[
+        ("kwriteconfig6", kwrite_args("PointerAcceleration", "0")),
+        ("kwriteconfig5", kwrite_args("PointerAcceleration", "0")),
+    ]);
+    let _ = run_first_program(&[
+        ("qdbus6", vec!["org.kde.KWin".into(), "/KWin".into(), "reconfigure".into()]),
+        ("qdbus", vec!["org.kde.KWin".into(), "/KWin".into(), "reconfigure".into()]),
+    ]);
+    true
+}
+
+/// Hardened unit embedded for the GUI's "install service" action.  Keep in
+/// sync with scripts/rawaccel-rust.service.
+const HARDENED_SERVICE_UNIT: &str = r#"[Unit]
+Description=RawAccel Rust Mouse Daemon
+After=systemd-udevd.service systemd-modules-load.service
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStartPre=-/bin/sh -c 'test -e /dev/uinput || /sbin/modprobe uinput 2>/dev/null'
+ExecStart=/usr/bin/rawaccel-daemon /etc/rawaccel/settings.json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+NoNewPrivileges=true
+RemoveIPC=true
+ProtectHostname=true
+SystemCallArchitectures=native
+UMask=0077
+ReadWritePaths=/etc/rawaccel /run
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SupplementaryGroups=input
+Nice=-10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rawaccel
+
+[Install]
+WantedBy=multi-user.target
+"#;
 
 fn ui_button(label: &str) -> Button {
     let b = Button::with_label(label);
@@ -336,15 +765,29 @@ fn build_ui(app: &Application) {
 
     let path = {
         let p = find_config_path();
-        if p.exists() { p } else {
+        if p.exists() {
+            p
+        } else {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/home/a".into());
             let p = std::path::PathBuf::from(home).join(".config/rawaccel/settings.json");
-            let _ = std::fs::create_dir_all(p.parent().unwrap());
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let _ = save_config(&AppConfig::default(), &p);
             p
         }
     };
-    let cfg = Rc::new(RefCell::new(load_config(&path).unwrap_or_default()));
+    // Never silently default-and-overwrite a corrupt existing config: remember
+    // the load error and refuse to save until the user reloads a valid file.
+    let initial_load = load_config(&path);
+    let load_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(match &initial_load {
+        Ok(_) => None,
+        Err(e) => Some(format!("Config okunamadı ({}): {e}", path.display())),
+    }));
+    let cfg = Rc::new(RefCell::new(initial_load.unwrap_or_default()));
+    let loaded_mtime: Rc<RefCell<Option<std::time::SystemTime>>> = Rc::new(RefCell::new(
+        std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()),
+    ));
 
     // Hero
     let hero = GtkBox::new(Orientation::Horizontal, 16);
@@ -403,11 +846,17 @@ fn build_ui(app: &Application) {
     btn_apply.add_css_class("suggested-action");
     let btn_save = ui_button("Kaydet");
     let btn_reload = ui_button("Yükle");
-    let btn_new_preset = ui_button("Preset Ekle (natural)");
+    let preset_combo = ComboBoxText::new();
+    for name in presets::preset_names() {
+        preset_combo.append(Some(name), name);
+    }
+    preset_combo.set_active(Some(0));
+    let btn_new_preset = ui_button("Preset Ekle");
     let btn_start_daemon = ui_button("Daemon Başlat (pkexec)");
     profile_actions.append(&btn_apply);
     profile_actions.append(&btn_save);
     profile_actions.append(&btn_reload);
+    profile_actions.append(&preset_combo);
     profile_actions.append(&btn_new_preset);
     let actions_spacer = GtkBox::new(Orientation::Horizontal, 0);
     actions_spacer.set_hexpand(true);
@@ -416,20 +865,92 @@ fn build_ui(app: &Application) {
     profile_body.append(&profile_actions);
 
     let dev_row = GtkBox::new(Orientation::Horizontal, 8);
-    let dev_lbl = Label::new(Some("Cihaz eşleşmesi (ad/id)"));
+    let dev_lbl = Label::new(Some("Cihaz eşleşmesi (device_id)"));
     dev_lbl.add_css_class("field-label");
     dev_row.append(&dev_lbl);
-    let device_match_entry = gtk4::Entry::builder().placeholder_text("örn. Logitech (boş = aktif profil)").hexpand(true).build();
+    let device_match_entry = gtk4::Entry::builder().placeholder_text("örn. usb:046d:c09b:... (boş = tüm cihazlar)").hexpand(true).build();
     dev_row.append(&device_match_entry);
-    dev_row.append(&help_btn(&window, "Cihaz eşleşme", "Bu profilin hangi mouse için kullanılacağını belirler. Mouse adı/id içinde bu yazı geçerse bu profil seçilir. Boş bırakırsan aktif profil kullanılır.\nÇocuk anlatımı: Bu ayar hangi mouse'a ait?"));
+    let device_pick_combo = ComboBoxText::new();
+    device_pick_combo.append(Some(""), "Cihaz seç…");
+    device_pick_combo.set_active_id(Some(""));
+    dev_row.append(&device_pick_combo);
+    dev_row.append(&help_btn(&window, "Cihaz eşleşme", "Bu profilin hangi mouse için kullanılacağını belirler. Tam device_id eşleşmesi önceliklidir; boş bırakılan profiller tüm cihazlar için geçerlidir.\nÇocuk anlatımı: Bu ayar hangi mouse'a ait?"));
     profile_body.append(&dev_row);
+
+    let app_row = GtkBox::new(Orientation::Horizontal, 8);
+    let app_lbl = Label::new(Some("Uygulama eşleşmesi (match_app)"));
+    app_lbl.add_css_class("field-label");
+    app_row.append(&app_lbl);
+    let match_app_entry = gtk4::Entry::builder().placeholder_text("örn. cs2 (boş = her uygulama)").hexpand(true).build();
+    app_row.append(&match_app_entry);
+    app_row.append(&help_btn(&window, "Uygulama eşleşme", "Bu profil yalnızca odaktaki uygulama adı bu metni içerdiğinde uygulanır. Boş bırakılırsa her uygulamada geçerlidir."));
+    profile_body.append(&app_row);
+
+    let io_row = GtkBox::new(Orientation::Horizontal, 8);
+    let io_lbl = Label::new(Some("JSON dosyası"));
+    io_lbl.add_css_class("field-label");
+    io_row.append(&io_lbl);
+    let io_path = gtk4::Entry::builder().placeholder_text("/path/to/profiles.json").hexpand(true).build();
+    io_row.append(&io_path);
+    let btn_export_cfg = ui_button("Dışa Aktar");
+    let btn_import_cfg = ui_button("İçe Aktar");
+    io_row.append(&btn_export_cfg);
+    io_row.append(&btn_import_cfg);
+    io_row.append(&help_btn(&window, "İçe/Dışa Aktarma", "Dışa Aktar: tüm config'i JSON dosyasına yazar. İçe Aktar: tek profil nesnesi, {\"profiles\":[...]}, dizi veya satır akışı biçimini okur ve profilleri ekler."));
+    profile_body.append(&io_row);
     root.append(&profile_card);
 
     let status = Label::new(Some("Hazır"));
     status.set_xalign(0.0);
     status.set_wrap(true);
+    status.set_selectable(true);
     status.add_css_class("status");
+    if let Some(err) = load_error.borrow().as_ref() {
+        status.set_text(&format!("⚠️ {err}"));
+    }
     root.append(&status);
+
+    // KDE double-acceleration warning bar
+    let kde_warn_bar = GtkBox::new(Orientation::Horizontal, 8);
+    let kde_warn_label = Label::new(None);
+    kde_warn_label.set_xalign(0.0);
+    kde_warn_label.set_wrap(true);
+    kde_warn_label.set_hexpand(true);
+    let btn_kde_fix = ui_button("Şimdi Düzelt (Flat)");
+    kde_warn_bar.append(&kde_warn_label);
+    kde_warn_bar.append(&btn_kde_fix);
+    kde_warn_bar.set_visible(false);
+    root.append(&kde_warn_bar);
+    let update_kde_warn: Rc<dyn Fn()> = {
+        let bar = kde_warn_bar.clone();
+        let lbl = kde_warn_label.clone();
+        Rc::new(move || {
+            if !is_kde_session() {
+                bar.set_visible(false);
+                return;
+            }
+            match kde_libinput_accel_state() {
+                1 => {
+                    lbl.set_markup("<b>KDE: Fare ivmesi devre dışı değil!</b> KDE, RawAccel'in üzerine kendi ivme eğrisini uygular → çift ivme. Sistem Ayarları → Giriş Aygıtları → Fare → İşaretçi ivmesi = Düz (Flat) yapın ya da sağdaki düğmeyi kullanın.");
+                    bar.set_visible(true);
+                }
+                _ => bar.set_visible(false),
+            }
+        })
+    };
+    update_kde_warn();
+    {
+        let update = update_kde_warn.clone();
+        let status_c = status.clone();
+        btn_kde_fix.connect_clicked(move |_| {
+            if kde_apply_flat_accel() {
+                update();
+                status_c.set_text("KDE libinput ivmesi kapatıldı (Flat).");
+            } else {
+                status_c.set_text("kwriteconfig6/5 bulunamadı — Sistem Ayarları → Fare → İşaretçi ivmesi = Düz seçin.");
+            }
+        });
+    }
 
     let left = GtkBox::new(Orientation::Vertical, 14);
     let right = GtkBox::new(Orientation::Vertical, 14);
@@ -642,20 +1163,24 @@ fn build_ui(app: &Application) {
     status_box.append(&status_devices);
 
     let btn_refresh_status = ui_button("Durum Yenile");
+    let btn_latency = ui_button("Gecikme Ölç");
     let btn_install_service = ui_button("Servisi Kur/Etkinleştir (pkexec)");
     let row_status = GtkBox::new(Orientation::Horizontal, 8);
     row_status.append(&btn_refresh_status);
+    row_status.append(&btn_latency);
     row_status.append(&btn_install_service);
     status_box.append(&row_status);
     left.append(&status_frame);
 
     // HID++ card
     let (hidpp_card, hidpp_box) = make_card("HID++ / Cihaz Araçları");
-    let btn_hidpp = ui_button("HID++ Durumunu Getir");
+    let btn_hidpp = ui_button("HID++ Bilgisi Getir");
+    let btn_receivers = ui_button("Receiver Tara");
     let btn_daemon_ping = ui_button("Daemon Ping");
     let hidpp_row = GtkBox::new(Orientation::Horizontal, 8);
     hidpp_row.append(&btn_daemon_ping);
     hidpp_row.append(&btn_hidpp);
+    hidpp_row.append(&btn_receivers);
     hidpp_box.append(&hidpp_row);
 
     let hidraw_lbl = Label::new(Some("HIDRAW"));
@@ -698,13 +1223,28 @@ fn build_ui(app: &Application) {
     hidpp_rate_row.append(&btn_set_rate);
     hidpp_box.append(&hidpp_rate_row);
 
+    let lod_lbl = Label::new(Some("LOD"));
+    lod_lbl.add_css_class("field-label");
+    let lod_combo = ComboBoxText::new();
+    lod_combo.append(Some("low"), "low");
+    lod_combo.append(Some("medium"), "medium");
+    lod_combo.append(Some("high"), "high");
+    lod_combo.set_active_id(Some("medium"));
+    lod_combo.set_hexpand(true);
+    let btn_set_lod = ui_button("LOD Uygula");
+    let hidpp_lod_row = GtkBox::new(Orientation::Horizontal, 8);
+    hidpp_lod_row.append(&lod_lbl);
+    hidpp_lod_row.append(&lod_combo);
+    hidpp_lod_row.append(&btn_set_lod);
+    hidpp_box.append(&hidpp_lod_row);
+
     let hidpp_out_title = Label::new(Some("Çıktı"));
     hidpp_out_title.set_xalign(0.0);
     hidpp_out_title.add_css_class("section-title");
     hidpp_box.append(&hidpp_out_title);
     let output_panel = GtkBox::new(Orientation::Vertical, 4);
     output_panel.add_css_class("output-panel");
-    let hidpp_out = Label::new(Some("HID++ durumunu görmek için \"HID++ Durumunu Getir\" düğmesine bas."));
+    let hidpp_out = Label::new(Some("HID++ bilgisi için \"HID++ Bilgisi Getir\" düğmesine bas."));
     hidpp_out.set_xalign(0.0);
     hidpp_out.set_hexpand(true);
     hidpp_out.set_selectable(true);
@@ -719,64 +1259,233 @@ fn build_ui(app: &Application) {
     let scroll = ScrolledWindow::builder().child(&root).vexpand(true).build();
     window.set_child(Some(&scroll));
 
-    // daemon status polling (manual button for simplicity)
+    // Device picker fills the device_match_entry when the user chooses a
+    // detected device; guard suppresses programmatic repopulation side effects.
+    let device_pick_guard = Rc::new(std::cell::Cell::new(false));
     {
+        let entry = device_match_entry.clone();
+        let guard = device_pick_guard.clone();
+        device_pick_combo.connect_changed(move |c| {
+            if guard.get() {
+                return;
+            }
+            if let Some(id) = c.active_id() {
+                if !id.is_empty() {
+                    entry.set_text(&id);
+                }
+            }
+        });
+    }
+
+    // ── Daemon status refresh (async; reads the JSON `status` RPC) ───────────
+    let refresh_status: Rc<dyn Fn()> = {
         let status_daemon_c = status_daemon.clone();
         let status_service_c = status_service.clone();
         let status_config_c = status_config.clone();
         let status_devices_c = status_devices.clone();
-        let btn = btn_refresh_status.clone();
-        let btn_install = btn_install_service.clone();
-
-        let refresh_status = std::rc::Rc::new(move || {
-            match daemon_cmd("active") {
-                Ok(r) => status_daemon_c.set_markup(&format!("<span foreground='#34d399'><b>●</b></span> Daemon: aktif (profil: {})", gtk4::glib::markup_escape_text(&r))),
-                Err(e) => status_daemon_c.set_markup(&format!("<span foreground='#f87171'><b>●</b></span> Daemon: kapalı ({})", gtk4::glib::markup_escape_text(&e))),
-            }
-            let svc = std::process::Command::new("bash").arg("-lc").arg("systemctl is-active rawaccel-rust.service 2>/dev/null || true").output();
-            let svc_s = svc.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let device_pick = device_pick_combo.clone();
+        let pick_guard = device_pick_guard.clone();
+        let update_kde = update_kde_warn.clone();
+        Rc::new(move || {
+            let svc = std::process::Command::new("systemctl")
+                .args(["is-active", "rawaccel-rust.service"])
+                .output()
+                .ok();
+            let svc_s = svc
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
             if svc_s == "active" {
                 status_service_c.set_markup("<span foreground='#34d399'><b>●</b></span> Servis: aktif");
             } else {
                 let txt = if svc_s.is_empty() { "bilinmiyor".to_string() } else { svc_s };
-                status_service_c.set_markup(&format!("<span foreground='#f87171'><b>●</b></span> Servis: {}", gtk4::glib::markup_escape_text(&txt)));
+                status_service_c.set_markup(&format!(
+                    "<span foreground='#f87171'><b>●</b></span> Servis: {}",
+                    gtk4::glib::markup_escape_text(&txt)
+                ));
             }
             let p = find_config_path();
             let exists = p.exists();
             let color = if exists { "#34d399" } else { "#f87171" };
-            status_config_c.set_markup(&format!("<span foreground='{}'><b>●</b></span> Config: {}", color, gtk4::glib::markup_escape_text(&p.display().to_string())));
+            status_config_c.set_markup(&format!(
+                "<span foreground='{}'><b>●</b></span> Config: {}",
+                color,
+                gtk4::glib::markup_escape_text(&p.display().to_string())
+            ));
+            update_kde();
 
-            match daemon_cmd("devices") {
-                Ok(r) => {
-                    let txt = r.trim();
-                    if txt.is_empty() || txt == "none" {
-                        status_devices_c.set_markup("<span foreground='#f87171'><b>●</b></span> Yakalanan cihaz: yok");
-                    } else {
-                        status_devices_c.set_markup(&format!("<span foreground='#34d399'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(txt)));
+            let sd = status_daemon_c.clone();
+            let sv = status_devices_c.clone();
+            let dpc = device_pick.clone();
+            let guard = pick_guard.clone();
+            spawn_daemon_cmd("status".into(), Duration::from_secs(2), move |res| {
+                match res {
+                    Ok(r) => match serde_json::from_str::<serde_json::Value>(&r) {
+                        Ok(v) => {
+                            let active = v.get("active_profile").and_then(|x| x.as_str()).unwrap_or("");
+                            let app = v.get("current_app").and_then(|x| x.as_str()).unwrap_or("");
+                            let raw_on = v.get("use_raw_input").and_then(|x| x.as_bool()).unwrap_or(true);
+                            let uptime = v.get("uptime_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                            sd.set_markup(&format!(
+                                "<span foreground='#34d399'><b>●</b></span> Daemon: aktif (profil: {}, odak: {}, raw_input: {}, çalışma: {}s)",
+                                gtk4::glib::markup_escape_text(active),
+                                gtk4::glib::markup_escape_text(if app.is_empty() { "-" } else { app }),
+                                if raw_on { "açık" } else { "kapalı" },
+                                uptime / 1000
+                            ));
+                            let devs = v.get("devices").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            if devs.is_empty() {
+                                sv.set_markup("<span foreground='#f59e0b'><b>●</b></span> Yakalanan cihaz: yok");
+                            } else {
+                                let mut text = String::new();
+                                for (i, d) in devs.iter().enumerate() {
+                                    if i > 0 { text.push('\n'); }
+                                    let name = d.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+                                    let prof = d.get("profile").and_then(|x| x.as_str()).unwrap_or("");
+                                    let path = d.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                                    let dpi = d.get("dpi").and_then(|x| x.as_i64()).unwrap_or(0);
+                                    let poll = d.get("real_polling_rate").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let batt = d.get("detected_battery").and_then(|x| x.as_i64()).unwrap_or(-1);
+                                    text.push_str(&format!("• {name} [{prof}] {path} — {dpi} dpi"));
+                                    if poll > 0 { text.push_str(&format!(", {poll} Hz")); }
+                                    if (0..=100).contains(&batt) { text.push_str(&format!(", pil %{batt}")); }
+                                    if let Some(g) = d.get("telem_gain").and_then(|x| x.as_f64()) {
+                                        let ini = d.get("telem_in_ips").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                        let outi = d.get("telem_out_ips").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                        text.push_str(&format!("\n   hız: {ini:.1} → {outi:.1} IPS (x{g:.2})"));
+                                    }
+                                    if let Some(p50) = d.get("lat_p50_us").and_then(|x| x.as_f64()) {
+                                        let p95 = d.get("lat_p95_us").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                        text.push_str(&format!("\n   gecikme: p50 {p50:.1} µs, p95 {p95:.1} µs"));
+                                    }
+                                }
+                                sv.set_markup(&format!(
+                                    "<span foreground='#34d399'><b>●</b></span> Yakalanan cihazlar ({}):\n{}",
+                                    devs.len(),
+                                    gtk4::glib::markup_escape_text(&text)
+                                ));
+                                let prev = dpc.active_id().map(|s| s.to_string()).unwrap_or_default();
+                                guard.set(true);
+                                dpc.remove_all();
+                                dpc.append(Some(""), "Cihaz seç…");
+                                let mut found = prev.is_empty();
+                                for d in &devs {
+                                    let id = d.get("device_id").and_then(|x| x.as_str()).unwrap_or("");
+                                    if id.is_empty() { continue; }
+                                    let name = d.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+                                    dpc.append(Some(id), &format!("{name} — {id}"));
+                                    if id == prev { found = true; }
+                                }
+                                if found {
+                                    dpc.set_active_id(Some(&prev));
+                                } else {
+                                    dpc.set_active_id(Some(""));
+                                }
+                                guard.set(false);
+                            }
+                        }
+                        Err(e) => sd.set_markup(&format!(
+                            "<span foreground='#f87171'><b>●</b></span> Daemon: geçersiz durum yanıtı ({})",
+                            gtk4::glib::markup_escape_text(&e.to_string())
+                        )),
+                    },
+                    Err(e) => {
+                        sd.set_markup(&format!(
+                            "<span foreground='#f87171'><b>●</b></span> Daemon: ulaşılamıyor ({})",
+                            gtk4::glib::markup_escape_text(&e)
+                        ));
+                        sv.set_markup("<span foreground='#f87171'><b>●</b></span> Yakalanan cihaz: yok (daemon kapalı)");
                     }
                 }
-                Err(e) => {
-                    status_devices_c.set_markup(&format!("<span foreground='#f87171'><b>●</b></span> Yakalanan cihazlar: {}", gtk4::glib::markup_escape_text(&e)));
-                }
-            }
-        });
-        let rs = refresh_status.clone();
-        btn.connect_clicked(move |_| { (rs)(); });
-        (*refresh_status)();
-
-        let status_c2 = status.clone();
-        btn_install.connect_clicked(move |_| {
-            std::thread::spawn(|| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/home/a".into());
-                let daemon_src = if std::path::Path::new("/usr/bin/rawaccel-daemon").exists() { "/usr/bin/rawaccel-daemon".to_string() } else { format!("{home}/.local/bin/rawaccel-daemon") };
-                let cli_src = if std::path::Path::new("/usr/bin/rawaccel-cli").exists() { "/usr/bin/rawaccel-cli".to_string() } else { format!("{home}/.local/bin/rawaccel-cli") };
-                let cfg_src = if std::path::Path::new("/etc/rawaccel/settings.json").exists() { "/etc/rawaccel/settings.json".to_string() } else { format!("{home}/.config/rawaccel/settings.json") };
-                let cmd = format!(
-                    "install -Dm755 '{daemon_src}' /usr/bin/rawaccel-daemon && install -Dm755 '{cli_src}' /usr/bin/rawaccel-cli && mkdir -p /etc/rawaccel && [ -f /etc/rawaccel/settings.json ] || install -Dm644 '{cfg_src}' /etc/rawaccel/settings.json && cat > /usr/lib/systemd/system/rawaccel-rust.service <<'UNIT'\n[Unit]\nDescription=RawAccel Rust Mouse Daemon\nAfter=multi-user.target\n\n[Service]\nType=simple\nExecStart=/usr/bin/rawaccel-daemon /etc/rawaccel/settings.json\nRestart=on-failure\nRestartSec=1\n\n[Install]\nWantedBy=multi-user.target\nUNIT\n systemctl daemon-reload && systemctl enable --now rawaccel-rust.service"
-                );
-                let _ = std::process::Command::new("pkexec").arg("bash").arg("-c").arg(cmd).spawn();
             });
-            status_c2.set_text("Servis kurulumu istendi (pkexec). Şifreyi onaylayın, sonra Durum Yenile'ye basın.");
+        })
+    };
+    {
+        let rs = refresh_status.clone();
+        btn_refresh_status.connect_clicked(move |_| rs());
+    }
+    refresh_status();
+
+    {
+        let out = hidpp_out.clone();
+        let st = status.clone();
+        btn_latency.connect_clicked(move |_| {
+            let out2 = out.clone();
+            let st2 = st.clone();
+            spawn_daemon_cmd("latency".into(), Duration::from_secs(3), move |res| {
+                match res {
+                    Ok(r) => {
+                        out2.set_text(&format!("Gecikme istatistikleri (histogramlar sıfırlandı):\n{r}"));
+                        st2.set_text("Gecikme istatistikleri alındı ve histogramlar sıfırlandı.");
+                    }
+                    Err(e) => st2.set_text(&format!("Gecikme hatası: {e}")),
+                }
+            });
+        });
+    }
+
+    {
+        let status_c2 = status.clone();
+        let refresh_c2 = refresh_status.clone();
+        btn_install_service.connect_clicked(move |_| {
+            let status_c3 = status_c2.clone();
+            let refresh_c3 = refresh_c2.clone();
+            status_c2.set_text("Servis kurulumu istendi (pkexec). Şifreyi onaylayın…");
+            spawn_worker_to_gtk(move || {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/home/a".into());
+                let pick = |installed: &str, local: String| -> String {
+                    if std::path::Path::new(installed).exists() { installed.to_string() } else { local }
+                };
+                let daemon_src = pick("/usr/bin/rawaccel-daemon", format!("{home}/.local/bin/rawaccel-daemon"));
+                let cli_src = pick("/usr/bin/rawaccel-cli", format!("{home}/.local/bin/rawaccel-cli"));
+                let cfg_src = pick("/etc/rawaccel/settings.json", format!("{home}/.config/rawaccel/settings.json"));
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let unit_tmp = std::env::temp_dir().join(format!("rawaccel-unit-{}-{stamp}.service", std::process::id()));
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    use std::io::Write as _;
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&unit_tmp)
+                    {
+                        Ok(mut f) => { let _ = f.write_all(HARDENED_SERVICE_UNIT.as_bytes()); }
+                        Err(e) => {
+                            return format!("Servis kurulumu: geçici unit yazılamadı: {e}");
+                        }
+                    }
+                }
+                let script = r#"set -e
+install -Dm755 -- "$1" /usr/bin/rawaccel-daemon
+install -Dm755 -- "$2" /usr/bin/rawaccel-cli
+install -Dm644 -- "$4" /usr/lib/systemd/system/rawaccel-rust.service
+mkdir -p /etc/rawaccel
+if [ ! -f /etc/rawaccel/settings.json ]; then install -Dm644 -- "$3" /etc/rawaccel/settings.json; fi
+systemctl daemon-reload
+systemctl enable --now rawaccel-rust.service
+"#;
+                let out = std::process::Command::new("pkexec")
+                    .arg("/bin/sh").arg("-c").arg(script).arg("rawaccel-service-install")
+                    .arg(&daemon_src).arg(&cli_src).arg(&cfg_src).arg(&unit_tmp)
+                    .output();
+                let _ = std::fs::remove_file(&unit_tmp);
+                match out {
+                    Ok(o) if o.status.success() => "Servis kuruldu ve başlatıldı (rawaccel-rust.service).".to_string(),
+                    Ok(o) => {
+                        let mut t = String::new();
+                        t.push_str(&String::from_utf8_lossy(&o.stdout));
+                        t.push_str(&String::from_utf8_lossy(&o.stderr));
+                        format!("Servis kurulumu başarısız: {}", t.trim())
+                    }
+                    Err(e) => format!("pkexec çalıştırılamadı: {e}"),
+                }
+            }, move |msg| {
+                status_c3.set_text(&msg);
+                refresh_c3();
+            });
         });
     }
 
@@ -788,7 +1497,7 @@ fn build_ui(app: &Application) {
         } else { combo.set_active(Some(0)); }
     }
 
-    fn load_selected_into_ui(cfg: &AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry) {
+    fn load_selected_into_ui(cfg: &AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry, match_app_entry: &gtk4::Entry) {
         let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| cfg.active_profile.clone());
         if let Some(p) = cfg.profiles.iter().find(|p| p.name == name).or_else(|| cfg.active_profile()) {
             raw_passthrough.set_active(p.prof.raw_passthrough);
@@ -808,6 +1517,7 @@ fn build_ui(app: &Application) {
             speed_min.set_value(p.prof.speed_min);
             speed_max.set_value(p.prof.speed_max);
             device_match_entry.set_text(&p.device_id);
+            match_app_entry.set_text(&p.match_app);
         }
     }
 
@@ -825,7 +1535,7 @@ fn build_ui(app: &Application) {
     };
 
     refresh_combo(&profile_combo, &cfg.borrow());
-    load_selected_into_ui(&cfg.borrow(), &profile_combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry);
+    load_selected_into_ui(&cfg.borrow(), &profile_combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry, &match_app_entry);
     {
         let c = cfg.borrow();
         let name = profile_combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
@@ -868,9 +1578,10 @@ fn build_ui(app: &Application) {
         let y_accel_c = y_accel.clone(); let y_exponent_c = y_exponent.clone(); let y_scale_c = y_scale.clone(); let y_power_exp_c = y_power_exp.clone(); let y_limit_c = y_limit.clone(); let y_offset_c = y_offset.clone(); let y_output_offset_c = y_output_offset.clone(); let y_same_c2 = y_same.clone(); let y_box_c2 = y_box.clone();
         let classic_box2 = classic_box.clone(); let power_box2 = power_box.clone(); let adv_box2 = adv_box.clone(); let mode_combo2 = mode_combo.clone();
         let device_match_entry_combo = device_match_entry.clone();
+        let match_app_entry_combo = match_app_entry.clone();
         profile_combo.connect_changed(move |_| {
             let c = cfg_c.borrow();
-            load_selected_into_ui(&c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_combo);
+            load_selected_into_ui(&c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_combo, &match_app_entry_combo);
             let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
             if let Some(p) = c.profiles.iter().find(|p| p.name == name).or_else(|| c.active_profile()) {
                 decay_rate_c.set_value(p.prof.accel_x.decay_rate);
@@ -915,21 +1626,30 @@ fn build_ui(app: &Application) {
         let combo = profile_combo.clone();
         let status_c = status.clone();
         let path_c = path.clone();
+        let load_err_c = load_error.clone();
+        let mtime_c = loaded_mtime.clone();
         btn_reload.connect_clicked(move |_| {
             match load_config(&path_c) {
                 Ok(newcfg) => {
                     *cfg_c.borrow_mut() = newcfg;
+                    *load_err_c.borrow_mut() = None;
+                    *mtime_c.borrow_mut() = std::fs::metadata(&path_c).ok().and_then(|m| m.modified().ok());
+                    combo.set_active(None);
                     let c = cfg_c.borrow();
                     refresh_combo(&combo, &c);
                     drop(c);
                     status_c.set_text("Config yüklendi.");
                 }
-                Err(e) => status_c.set_text(&format!("Yükleme hatası: {e}")),
+                Err(e) => {
+                    let msg = format!("Config okunamadı ({}): {e}", path_c.display());
+                    *load_err_c.borrow_mut() = Some(msg.clone());
+                    status_c.set_text(&format!("Yükleme hatası: {e}"));
+                }
             }
         });
     }
 
-    let apply_ui_to_cfg = |c: &mut AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry, decay_rate: &SpinButton, gamma: &SpinButton, motivity: &SpinButton, smooth: &SpinButton, sync_speed: &SpinButton, y_same: &CheckButton, y_accel: &SpinButton, y_exponent: &SpinButton, y_scale: &SpinButton, y_power_exp: &SpinButton, y_limit: &SpinButton, y_offset: &SpinButton, y_output_offset: &SpinButton| {
+    let apply_ui_to_cfg = |c: &mut AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry, decay_rate: &SpinButton, gamma: &SpinButton, motivity: &SpinButton, smooth: &SpinButton, sync_speed: &SpinButton, y_same: &CheckButton, y_accel: &SpinButton, y_exponent: &SpinButton, y_scale: &SpinButton, y_power_exp: &SpinButton, y_limit: &SpinButton, y_offset: &SpinButton, y_output_offset: &SpinButton, match_app_entry: &gtk4::Entry| {
         let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
         c.active_profile = name.clone();
         if let Some(p) = c.profiles.iter_mut().find(|p| p.name == name) {
@@ -981,7 +1701,8 @@ fn build_ui(app: &Application) {
             }
             p.prof.speed_min = speed_min.value();
             p.prof.speed_max = speed_max.value();
-            p.device_id = device_match_entry.text().to_string();
+            p.device_id = device_match_entry.text().trim().to_string();
+            p.match_app = match_app_entry.text().trim().to_string();
             p.sanitize();
         }
     };
@@ -991,14 +1712,32 @@ fn build_ui(app: &Application) {
         let raw_passthrough = raw_passthrough.clone(); let mode_combo = mode_combo.clone(); let output_dpi = output_dpi.clone(); let rotation = rotation.clone(); let snap = snap.clone();
         let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
         let device_match_entry_save = device_match_entry.clone();
+        let match_app_entry_save = match_app_entry.clone();
+        let load_err_save = load_error.clone();
+        let mtime_save = loaded_mtime.clone();
         let decay_rate_s = decay_rate.clone(); let gamma_s = gamma.clone(); let motivity_s = motivity.clone(); let smooth_s = smooth.clone(); let sync_speed_s = sync_speed.clone(); let y_same_s = y_same.clone();
         let y_accel_s = y_accel.clone(); let y_exponent_s = y_exponent.clone(); let y_scale_s = y_scale.clone(); let y_power_exp_s = y_power_exp.clone(); let y_limit_s = y_limit.clone(); let y_offset_s = y_offset.clone(); let y_output_offset_s = y_output_offset.clone();
         btn_save.connect_clicked(move |_| {
             let mut c = cfg_c.borrow_mut();
-            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_save, &decay_rate_s, &gamma_s, &motivity_s, &smooth_s, &sync_speed_s, &y_same_s, &y_accel_s, &y_exponent_s, &y_scale_s, &y_power_exp_s, &y_limit_s, &y_offset_s, &y_output_offset_s);
-            let save_res = save_config_maybe_pkexec(&c, &path_c);
+            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_save, &decay_rate_s, &gamma_s, &motivity_s, &smooth_s, &sync_speed_s, &y_same_s, &y_accel_s, &y_exponent_s, &y_scale_s, &y_power_exp_s, &y_limit_s, &y_offset_s, &y_output_offset_s, &match_app_entry_save);
+            if let Some(err) = load_err_save.borrow().as_ref() {
+                drop(c);
+                status_c.set_text(&format!("❌ Kaydedilmedi: config yükleme hatası çözülmedi ({err}). Önce Yükle'ye basın."));
+                return;
+            }
+            match stale_config_check(&path_c, &mtime_save) {
+                Err(msg) => { drop(c); status_c.set_text(&format!("❌ {msg}")); return; }
+                Ok(()) => {}
+            }
+            let save_res = save_config_secure(&c, &path_c);
             drop(c);
-            match save_res { Ok(_) => status_c.set_text("✅ Kaydedildi."), Err(e) => status_c.set_text(&format!("❌ Kaydetme hatası: {e}")) }
+            match save_res {
+                Ok(msg) => {
+                    *mtime_save.borrow_mut() = std::fs::metadata(&path_c).ok().and_then(|m| m.modified().ok());
+                    status_c.set_text(&format!("✅ {msg}"));
+                }
+                Err(e) => status_c.set_text(&format!("❌ Kaydetme hatası: {e}")),
+            }
         });
     }
 
@@ -1007,18 +1746,30 @@ fn build_ui(app: &Application) {
         let raw_passthrough = raw_passthrough.clone(); let mode_combo = mode_combo.clone(); let output_dpi = output_dpi.clone(); let rotation = rotation.clone(); let snap = snap.clone();
         let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
         let device_match_entry_apply = device_match_entry.clone();
+        let match_app_entry_apply = match_app_entry.clone();
+        let load_err_apply = load_error.clone();
+        let mtime_apply = loaded_mtime.clone();
         let decay_rate_a = decay_rate.clone(); let gamma_a = gamma.clone(); let motivity_a = motivity.clone(); let smooth_a = smooth.clone(); let sync_speed_a = sync_speed.clone(); let y_same_a = y_same.clone();
         let y_accel_a = y_accel.clone(); let y_exponent_a = y_exponent.clone(); let y_scale_a = y_scale.clone(); let y_power_exp_a = y_power_exp.clone(); let y_limit_a = y_limit.clone(); let y_offset_a = y_offset.clone(); let y_output_offset_a = y_output_offset.clone();
         btn_apply.connect_clicked(move |_| {
             let mut c = cfg_c.borrow_mut();
-            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_apply, &decay_rate_a, &gamma_a, &motivity_a, &smooth_a, &sync_speed_a, &y_same_a, &y_accel_a, &y_exponent_a, &y_scale_a, &y_power_exp_a, &y_limit_a, &y_offset_a, &y_output_offset_a);
-            let save_res = save_config_maybe_pkexec(&c, &path_c);
+            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_apply, &decay_rate_a, &gamma_a, &motivity_a, &smooth_a, &sync_speed_a, &y_same_a, &y_accel_a, &y_exponent_a, &y_scale_a, &y_power_exp_a, &y_limit_a, &y_offset_a, &y_output_offset_a, &match_app_entry_apply);
+            if let Some(err) = load_err_apply.borrow().as_ref() {
+                drop(c);
+                status_c.set_text(&format!("❌ Uygulanmadı: config yükleme hatası çözülmedi ({err}). Önce Yükle'ye basın."));
+                return;
+            }
+            match stale_config_check(&path_c, &mtime_apply) {
+                Err(msg) => { drop(c); status_c.set_text(&format!("❌ {msg}")); return; }
+                Ok(()) => {}
+            }
+            let save_res = save_config_secure(&c, &path_c);
             drop(c);
             match save_res {
-                Ok(_) => match daemon_cmd("reload") {
-                    Ok(r) => status_c.set_text(&format!("✅ Kaydedildi + daemon: {r}")),
-                    Err(e) => status_c.set_text(&format!("⚠️ Kaydedildi, daemon reload hata: {e}")),
-                },
+                Ok(msg) => {
+                    *mtime_apply.borrow_mut() = std::fs::metadata(&path_c).ok().and_then(|m| m.modified().ok());
+                    status_c.set_text(&format!("✅ {msg}"));
+                }
                 Err(e) => status_c.set_text(&format!("❌ Kaydetme hatası: {e}")),
             }
         });
@@ -1045,19 +1796,25 @@ fn build_ui(app: &Application) {
 
     {
         let cfg_c = cfg.clone(); let combo = profile_combo.clone(); let status_c = status.clone();
+        let preset_combo_c = preset_combo.clone();
         btn_new_preset.connect_clicked(move |_| {
+            let base = preset_combo_c
+                .active_id()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "natural".to_string());
             {
                 let mut c = cfg_c.borrow_mut();
-                let base = "natural";
-                let mut name = base.to_string();
+                let mut name = base.clone();
                 let mut i = 1;
                 while c.profiles.iter().any(|p| p.name == name) { i += 1; name = format!("{base}-{i}"); }
-                if let Some(mut dp) = presets::make_preset("natural") {
-                    dp.name = name.clone(); dp.prof.name = name.clone(); c.profiles.push(dp); c.active_profile = name;
+                if let Some(mut dp) = presets::make_preset(&base) {
+                    dp.name = name.clone(); dp.prof.name = name.clone(); c.profiles.push(dp); c.active_profile = name.clone();
+                    refresh_combo(&combo, &c);
+                    status_c.set_text(&format!("'{base}' preset'i '{name}' olarak eklendi (kaydetmeyi unutma)."));
+                    return;
                 }
             }
-            let c = cfg_c.borrow(); refresh_combo(&combo, &c); drop(c);
-            status_c.set_text("Preset eklendi.");
+            status_c.set_text(&format!("Bilinmeyen preset: {base}"));
         });
     }
     {
@@ -1448,6 +2205,88 @@ fn build_ui(app: &Application) {
                 cr.move_to(right - ext.width(), h - 10.0);
                 let _ = cr.show_text(xlabel);
             }
+        });
+    }
+
+    // ── Config export/import ────────────────────────────────────────────────
+    {
+        let cfg_c = cfg.clone();
+        let path_c = io_path.clone();
+        let status_c = status.clone();
+        btn_export_cfg.connect_clicked(move |_| {
+            let out_path = path_c.text().trim().to_string();
+            if out_path.is_empty() {
+                status_c.set_text("❌ Dışa aktarma dosya yolu boş.");
+                return;
+            }
+            let c = cfg_c.borrow();
+            match rawaccel_core::config::app_config_to_json(&c) {
+                Ok(json) => match std::fs::write(&out_path, json) {
+                    Ok(()) => status_c.set_text(&format!("✅ Config dışa aktarıldı: {out_path}")),
+                    Err(e) => status_c.set_text(&format!("❌ Dışa aktarma hatası: {e}")),
+                },
+                Err(e) => status_c.set_text(&format!("❌ JSON hatası: {e}")),
+            }
+        });
+    }
+    {
+        let cfg_c = cfg.clone();
+        let path_c = io_path.clone();
+        let combo = profile_combo.clone();
+        let status_c = status.clone();
+        let load_err_c = load_error.clone();
+        btn_import_cfg.connect_clicked(move |_| {
+            let in_path = path_c.text().trim().to_string();
+            if in_path.is_empty() {
+                status_c.set_text("❌ İçe aktarma dosya yolu boş.");
+                return;
+            }
+            match std::fs::read_to_string(&in_path) {
+                Ok(text) => {
+                    let mut c = cfg_c.borrow_mut();
+                    match import_profiles_from_text(&mut c, &text) {
+                        Ok(n) => {
+                            *load_err_c.borrow_mut() = None;
+                            combo.set_active(None);
+                            refresh_combo(&combo, &c);
+                            status_c.set_text(&format!(
+                                "✅ {n} profil içe aktarıldı (kaydetmeyi unutma)."
+                            ));
+                        }
+                        Err(e) => status_c.set_text(&format!("❌ İçe aktarma hatası: {e}")),
+                    }
+                }
+                Err(e) => status_c.set_text(&format!("❌ Dosya okunamadı: {e}")),
+            }
+        });
+    }
+    // ── HID++ LOD ───────────────────────────────────────────────────────────
+    {
+        let he = hidraw_combo.clone();
+        let lc = lod_combo.clone();
+        let out = hidpp_out.clone();
+        let status_c = status.clone();
+        btn_set_lod.connect_clicked(move |_| {
+            let path = he.active_id().map(|s| s.to_string()).unwrap_or_else(|| "/dev/hidraw0".into());
+            let lod = lc.active_id().map(|s| s.to_string()).unwrap_or_else(|| "medium".into());
+            let out_c = out.clone();
+            let st_c = status_c.clone();
+            spawn_daemon_cmd(format!("hidpp-set-lod {path} {lod}"), Duration::from_secs(5), move |res| {
+                match res {
+                    Ok(r) if r.trim() == "ok" => {
+                        out_c.set_text(&format!("LOD '{lod}' uygulandı ({path})."));
+                        st_c.set_text(&format!("LOD '{lod}': {path}"));
+                    }
+                    Ok(r) => {
+                        out_c.set_text(&format!("LOD yanıtı: {r}"));
+                        st_c.set_text(&format!("LOD: {r}"));
+                    }
+                    Err(e) => {
+                        out_c.set_text(&format!("LOD hata: {e}"));
+                        st_c.set_text(&format!("LOD hata: {e}"));
+                    }
+                }
+            });
         });
     }
 

@@ -1,0 +1,14 @@
+# RawAccel libinput quirk
+#
+# Any virtual mouse whose name ends with "(RawAccel)" is treated like a
+# trackball so the libinput default acceleration profile is Flat.  This
+# prevents compositors (KDE/GNOME/sway/X11) from stacking their own curve on
+# top of RawAccel's output.
+#
+# ModelTrackball is preferred over INPUT_PROP_POINTING_STICK because libinput
+# skips trackpoint-style pointer speed normalisation for it, preserving the
+# 1:1 output produced by RawAccel.
+
+[RawAccel Virtual Mouse]
+MatchName=*(RawAccel)
+ModelTrackball=1
