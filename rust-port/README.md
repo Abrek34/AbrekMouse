@@ -54,6 +54,15 @@ C++ portunun `/usr/bin/rawaccel-*`, `99-rawaccel.rules` ve
 yeniden giriş yapın** (socket `root:input 0660`'dır ve `SO_PEERCRED` denetimi
 `input` grubu ister).
 
+### GUI kurulum sihirbazı
+```bash
+bash rust-port/install-gui.sh
+```
+Sihirbaz sırasıyla bağımlılık kurulumu, release derleme, sisteme kurulum ve
+servis etkinleştirmeyi arka planda çalıştırır. Mevcut
+`/etc/rawaccel/settings.json` korunur; `-rust` dışındaki dosyalara dokunulmaz;
+kurulum sonrası `input` grubu için oturumu kapatıp yeniden açmanız gerekir.
+
 ## IPC
 Varsayılan socket yolu sırası: `$RAWACCEL_SOCKET` →
 `$XDG_RUNTIME_DIR/rawaccel-rust.sock` → `/run/rawaccel-rust.sock`.

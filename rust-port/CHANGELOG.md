@@ -1,5 +1,27 @@
 # Rust Port Changelog
 
+## [2.1.1-rust] — 2026-12-31 — Kararlı Sürüm (InstallGUI güncellemesi)
+
+### Düzeltildi / Geliştirildi
+- **Rust GUI kurulum sihirbazı (`rawaccel-installer-rust`):** Uzun süren
+  bağımlılık, derleme, kurulum ve servis işlemleri arka plan thread'ine
+  alındı; GTK arayüzü artık kilitlenmiyor ve aynı anda ikinci bir işlem
+  başlatılamıyor.
+- **Sisteme Kur:** Mevcut `/etc/rawaccel/settings.json` korunurken dizin/dosya
+  sahipliği ve izinleri (`root:root`, `0755`/`0644`) düzenleniyor; `uinput`
+  modülü yükleniyor, udev kuralları yeniden yüklenip `input`/`hidraw`/`uinput`
+  tetikleniyor; çağıran kullanıcı `input` grubuna ekleniyor ve oturum
+  yenileme notu loglanıyor. Installer kendini de
+  `/usr/bin/rawaccel-installer-rust` olarak güncelliyor.
+- **Kaldır:** Yalnız `-rust` dosyaları silinirken stale
+  `/run/rawaccel-rust.sock` ve kilit dosyası da temizleniyor; udev kuralları
+  yeniden yükleniyor.
+- **Ana GUI servis kurulumu:** Gömülü systemd unit'i
+  `scripts/rawaccel-rust.service` ile senkronlandı (`Documentation=`), servis
+  kurulumunda config izinleri düzenleniyor ve `input` grubu oturum notu
+  durum satırına ekleniyor.
+- **README:** GUI kurulum sihirbazı kullanımı belgelendi.
+
 ## [2.1.0-rust] — 2026-12-31 — Kararlı Sürüm
 
 İlk kararlı Rust portu sürümü. C++ portuyla aynı sistemde çakışmadan çalışır;

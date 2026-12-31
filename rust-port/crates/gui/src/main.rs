@@ -490,6 +490,7 @@ fn kde_apply_flat_accel() -> bool {
 /// sync with scripts/rawaccel-rust.service.
 const HARDENED_SERVICE_UNIT: &str = r#"[Unit]
 Description=RawAccel Rust Mouse Daemon
+Documentation=https://github.com/Abrek34/AbrekMouse
 After=systemd-udevd.service systemd-modules-load.service
 StartLimitIntervalSec=60
 StartLimitBurst=10
@@ -1573,8 +1574,22 @@ mkdir -p /etc/rawaccel
 if [ ! -f /etc/rawaccel/settings.json ]; then
     install -Dm644 -o root -g root -- "$2" /etc/rawaccel/settings.json
 fi
+chown root:root /etc/rawaccel /etc/rawaccel/settings.json 2>/dev/null || true
+chmod 0755 /etc/rawaccel 2>/dev/null || true
+chmod 0644 /etc/rawaccel/settings.json 2>/dev/null || true
 systemctl daemon-reload
 systemctl enable --now rawaccel-rust.service
+TARGET_USER=""
+if [ -n "${PKEXEC_UID:-}" ]; then
+    TARGET_USER="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
+fi
+if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != root ] && id "$TARGET_USER" >/dev/null 2>&1; then
+    if ! id -nG "$TARGET_USER" | tr ' ' '\n' | grep -qx input; then
+        usermod -aG input "$TARGET_USER" >/dev/null 2>&1 || true
+        echo "NOTE: '$TARGET_USER' input grubuna eklendi."
+    fi
+    echo "NOTE: GUI/CLI'nin input grubuyla erişebilmesi için oturumu kapatıp yeniden açın."
+fi
 "#;
                 let out = std::process::Command::new("pkexec")
                     .arg("/bin/sh").arg("-c").arg(script).arg("rawaccel-service-install")
@@ -1582,7 +1597,15 @@ systemctl enable --now rawaccel-rust.service
                     .output();
                 let _ = std::fs::remove_dir_all(&dir);
                 match out {
-                    Ok(o) if o.status.success() => "Servis kuruldu ve başlatıldı (rawaccel-rust.service).".to_string(),
+                    Ok(o) if o.status.success() => {
+                        let mut t = "Servis kuruldu ve başlatıldı (rawaccel-rust.service).".to_string();
+                        let extra = String::from_utf8_lossy(&o.stdout);
+                        if !extra.trim().is_empty() {
+                            t.push(' ');
+                            t.push_str(extra.trim());
+                        }
+                        t
+                    }
                     Ok(o) => {
                         let mut t = String::new();
                         t.push_str(&String::from_utf8_lossy(&o.stdout));
