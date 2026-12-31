@@ -1,6 +1,6 @@
 # RawAccel Rust Mouse (Port)
 
-`/home/a/Masaüstü/AbrekMouse-main` (RawAccel Linux, C++) projesinin Rust portu.
+RawAccel Linux (C++) projesinin Rust portu.
 Amaç, C++ portu ve orijinal RawAccel davranışıyla uyumlu; çoklu cihaz, güvenli
 IPC, HID++ ve CLI/GUI paritesi tam bir Linux mouse ivme daemon'ı sunmak.
 
@@ -30,7 +30,7 @@ IPC, HID++ ve CLI/GUI paritesi tam bir Linux mouse ivme daemon'ı sunmak.
 ## Derleme / Test
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
-cd /home/a/Masaüstü/AbrekMouse-main/rust-port
+cd rust-port
 cargo test --workspace
 cargo build --release -p rawaccel-core -p rawaccel-cli -p rawaccel-daemon
 cargo build --release --manifest-path crates/gui/Cargo.toml
@@ -40,17 +40,25 @@ cargo build --release --manifest-path crates/gui/Cargo.toml
 ```bash
 sudo bash scripts/install.sh
 ```
-Script; binary'leri `/usr/bin` altına kurar, mevcut
+Script; binary'leri `/usr/bin/rawaccel-daemon-rust`,
+`/usr/bin/rawaccel-cli-rust`, `/usr/bin/rawaccel-gui-rust` ve
+`/usr/bin/rawaccel-installer-rust` adlarıyla kurar, mevcut
 `/etc/rawaccel/settings.json` dosyasına dokunmaz, sertleştirilmiş
-`rawaccel-rust.service` unit'ini, udev kurallarını, libinput quirk'ini
-(`/usr/share/libinput/50-rawaccel.quirks`) ve `uinput` modül yüklemesini
-kurar; çağıran kullanıcıyı `input` grubuna ekler. **Grup üyeliği için çıkış
-yapıp yeniden giriş yapın** (socket `root:input 0660`'dır ve `SO_PEERCRED`
-denetimi `input` grubu ister).
+`rawaccel-rust.service` unit'ini, udev kurallarını
+(`/usr/lib/udev/rules.d/99-rawaccel-rust.rules`), libinput quirk'ini
+(`/usr/share/libinput/50-rawaccel-rust.quirks`), masaüstü kısayolunu ve
+`uinput` modül yüklemesini (`/etc/modules-load.d/rawaccel-rust.conf`) kurar;
+çağıran kullanıcıyı `input` grubuna ekler. Tüm adlar `-rust` ekli olduğu için
+C++ portunun `/usr/bin/rawaccel-*`, `99-rawaccel.rules` ve
+`/run/rawaccel.sock` dosyalarıyla çakışmaz. **Grup üyeliği için çıkış yapıp
+yeniden giriş yapın** (socket `root:input 0660`'dır ve `SO_PEERCRED` denetimi
+`input` grubu ister).
 
 ## IPC
 Varsayılan socket yolu sırası: `$RAWACCEL_SOCKET` →
-`$XDG_RUNTIME_DIR/rawaccel.sock` → `/run/rawaccel.sock`.
+`$XDG_RUNTIME_DIR/rawaccel-rust.sock` → `/run/rawaccel-rust.sock`.
+CLI/GUI geçiş döneminde eski `/run/rawaccel.sock` ve
+`/tmp/rawaccel-rust.sock` yollarını da (yeni yollar bulunamazsa) dener.
 Güvenlik: `flock` tek örnek kilidi, canlı socket/non-socket yolu reddi, stale
 socket temizliği, `umask 0177` + `root:input 0660` (grup yoksa `0600`),
 `SO_PEERCRED` + NSS `getgrouplist` doğrulaması, 2 sn I/O timeout, 10 sn toplam
@@ -65,24 +73,24 @@ biçimlerini korur. Yeni JSON komutları: `status`, `latency`,
 
 ## CLI örnekleri
 ```bash
-rawaccel-cli path
-rawaccel-cli list
-rawaccel-cli show
-rawaccel-cli set gaming
-rawaccel-cli create-preset cs2 cs2-ayar
-rawaccel-cli set-param default acceleration 0.006
-rawaccel-cli export default > default.json
-rawaccel-cli import default.json
-rawaccel-cli diff default default.json
-rawaccel-cli validate
-rawaccel-cli status --json
-rawaccel-cli monitor 500
-rawaccel-cli latency --json
-rawaccel-cli set-active-app cs2
-rawaccel-cli reload
-rawaccel-cli hidpp --json
-rawaccel-cli receivers --json
-rawaccel-cli hidpp-set-lod /dev/hidraw3 low
+rawaccel-cli-rust path
+rawaccel-cli-rust list
+rawaccel-cli-rust show
+rawaccel-cli-rust set gaming
+rawaccel-cli-rust create-preset cs2 cs2-ayar
+rawaccel-cli-rust set-param default acceleration 0.006
+rawaccel-cli-rust export default > default.json
+rawaccel-cli-rust import default.json
+rawaccel-cli-rust diff default default.json
+rawaccel-cli-rust validate
+rawaccel-cli-rust status --json
+rawaccel-cli-rust monitor 500
+rawaccel-cli-rust latency --json
+rawaccel-cli-rust set-active-app cs2
+rawaccel-cli-rust reload
+rawaccel-cli-rust hidpp --json
+rawaccel-cli-rust receivers --json
+rawaccel-cli-rust hidpp-set-lod /dev/hidraw3 low
 ```
 
 ## Config uyumluluğu
@@ -110,5 +118,5 @@ rawaccel-cli hidpp-set-lod /dev/hidraw3 low
   ilgili Logitech donanımıyla doğrulanabilir; kod ve hata yolları unit
   testlerle kapsanır.
 - `uinput` çekirdek modülü mevcut değilse/derlenmemişse sanal cihaz
-  oluşturulamaz; `modules-load.d/rawaccel.conf` ve unit `ExecStartPre`
+  oluşturulamaz; `modules-load.d/rawaccel-rust.conf` ve unit `ExecStartPre`
   satırı yükleme için iki katman sağlar.

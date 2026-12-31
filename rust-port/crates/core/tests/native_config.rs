@@ -183,8 +183,8 @@ fn file_load_does_not_truncate_above_ipc_cap() {
 
 #[test]
 fn version_comparison_and_migration_gate_match_cpp() {
-    assert!(version_lt("0.4", "0.4.0") == false);
-    assert!(version_lt("0.4.0.1", "0.4.0") == false);
+    assert!(!version_lt("0.4", "0.4.0"));
+    assert!(!version_lt("0.4.0.1", "0.4.0"));
     assert!(version_lt("0.3.9", "0.4.0"));
     assert!(version_lt("0.6.4", "0.6.4.1"));
     assert!(version_lt("abc", "0.4.0"));

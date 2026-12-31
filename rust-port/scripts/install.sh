@@ -28,11 +28,11 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
 fi
 
 echo "==> Installing binaries"
-$SUDO install -Dm755 target/release/rawaccel-daemon /usr/bin/rawaccel-daemon
-$SUDO install -Dm755 target/release/rawaccel-cli /usr/bin/rawaccel-cli
-$SUDO install -Dm755 crates/gui/target/release/rawaccel-gui /usr/bin/rawaccel-gui
+$SUDO install -Dm755 target/release/rawaccel-daemon /usr/bin/rawaccel-daemon-rust
+$SUDO install -Dm755 target/release/rawaccel-cli /usr/bin/rawaccel-cli-rust
+$SUDO install -Dm755 crates/gui/target/release/rawaccel-gui /usr/bin/rawaccel-gui-rust
 if [[ -x crates/gui/target/release/installer ]]; then
-    $SUDO install -Dm755 crates/gui/target/release/installer /usr/bin/rawaccel-installer
+    $SUDO install -Dm755 crates/gui/target/release/installer /usr/bin/rawaccel-installer-rust
 fi
 
 echo "==> Config (preserving any existing settings.json)"
@@ -47,16 +47,16 @@ $SUDO chmod 0644 /etc/rawaccel/settings.json 2>/dev/null || true
 
 echo "==> System files"
 $SUDO install -Dm644 scripts/rawaccel-rust.service /usr/lib/systemd/system/rawaccel-rust.service
-$SUDO install -Dm644 scripts/99-rawaccel.rules /usr/lib/udev/rules.d/99-rawaccel.rules
-$SUDO install -Dm644 scripts/50-rawaccel.quirks /usr/share/libinput/50-rawaccel.quirks
-$SUDO install -Dm644 scripts/rawaccel.desktop /usr/share/applications/rawaccel-rust.desktop
+$SUDO install -Dm644 scripts/99-rawaccel-rust.rules /usr/lib/udev/rules.d/99-rawaccel-rust.rules
+$SUDO install -Dm644 scripts/50-rawaccel-rust.quirks /usr/share/libinput/50-rawaccel-rust.quirks
+$SUDO install -Dm644 scripts/rawaccel-rust.desktop /usr/share/applications/rawaccel-rust.desktop
 
 # Ensure the uinput module loads at boot (primary path; the unit also has a
 # failure-tolerant ExecStartPre fallback).
-if $SUDO sh -c 'mkdir -p /etc/modules-load.d && echo uinput > /etc/modules-load.d/rawaccel.conf'; then
+if $SUDO sh -c 'mkdir -p /etc/modules-load.d && echo uinput > /etc/modules-load.d/rawaccel-rust.conf'; then
     : # ok
 else
-    echo "WARN: could not write /etc/modules-load.d/rawaccel.conf (optional)" >&2
+    echo "WARN: could not write /etc/modules-load.d/rawaccel-rust.conf (optional)" >&2
 fi
 $SUDO modprobe uinput 2>/dev/null || echo "WARN: modprobe uinput failed (module may be builtin or reboot needed)" >&2
 

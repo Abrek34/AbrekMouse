@@ -12,3 +12,6 @@ anyhow = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.12"
 libc = "0.2"
+
+[lints]
+workspace = true

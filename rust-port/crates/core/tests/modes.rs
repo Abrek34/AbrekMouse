@@ -1,5 +1,5 @@
 use rawaccel_core::accel::Modifier;
-use rawaccel_core::config::{AccelArgs, AccelMode, CapMode, Profile};
+use rawaccel_core::config::{AccelArgs, AccelMode, Profile};
 use rawaccel_core::math::Vec2d;
 
 fn make_profile(mut args: AccelArgs) -> Profile {

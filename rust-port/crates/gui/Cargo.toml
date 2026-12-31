@@ -11,3 +11,9 @@ anyhow = "1"
 gtk4 = "0.9"
 
 [workspace]
+
+[lints.clippy]
+let_unit_value = "allow"
+single_match = "allow"
+too_many_arguments = "allow"
+field_reassign_with_default = "allow"

@@ -126,13 +126,25 @@ pub struct HidppShortPacket {
 
 impl HidppShortPacket {
     pub fn to_bytes(self) -> [u8; 7] {
-        [self.report_id, self.device_index, self.feature_index, self.function_id, self.software_id, self.params[0], self.params[1]]
+        [
+            self.report_id,
+            self.device_index,
+            self.feature_index,
+            (self.function_id << 4) | (self.software_id & 0x0F),
+            self.params[0],
+            self.params[1],
+            self.params[2],
+        ]
     }
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < 7 { return None; }
         Some(Self {
-            report_id: data[0], device_index: data[1], feature_index: data[2],
-            function_id: data[3], software_id: data[4], params: [data[5], data[6], 0],
+            report_id: data[0],
+            device_index: data[1],
+            feature_index: data[2],
+            function_id: data[3] >> 4,
+            software_id: data[3] & 0x0F,
+            params: [data[4], data[5], data[6]],
         })
     }
 }
@@ -150,15 +162,25 @@ pub struct HidppLongPacket {
 impl HidppLongPacket {
     pub fn to_bytes(self) -> [u8; 20] {
         let mut out = [0u8; 20];
-        out[0]=self.report_id; out[1]=self.device_index; out[2]=self.feature_index; out[3]=self.function_id; out[4]=self.software_id;
-        out[5..21].copy_from_slice(&self.params);
+        out[0] = self.report_id;
+        out[1] = self.device_index;
+        out[2] = self.feature_index;
+        out[3] = (self.function_id << 4) | (self.software_id & 0x0F);
+        out[4..20].copy_from_slice(&self.params);
         out
     }
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < 20 { return None; }
         let mut params = [0u8; 16];
         params.copy_from_slice(&data[4..20]);
-        Some(Self { report_id:data[0], device_index:data[1], feature_index:data[2], function_id:data[3], software_id:data[4], params })
+        Some(Self {
+            report_id: data[0],
+            device_index: data[1],
+            feature_index: data[2],
+            function_id: data[3] >> 4,
+            software_id: data[3] & 0x0F,
+            params,
+        })
     }
 }
 
@@ -581,6 +603,42 @@ mod tests {
         assert_eq!(HidppLiftOffDistance::parse("0"), None);
         assert_eq!(HidppLiftOffDistance::from_code(3), Some(HidppLiftOffDistance::High));
         assert_eq!(HidppLiftOffDistance::from_code(0), None);
+    }
+
+    #[test]
+    fn hidpp_packet_wire_format_roundtrip() {
+        // HID++ short report (7 bytes): byte 3 is function<<4|sw, params start at byte 4.
+        let short = HidppShortPacket {
+            report_id: 0x10,
+            device_index: 0x01,
+            feature_index: 0x0a,
+            function_id: 0x2,
+            software_id: 0x5,
+            params: [0xaa, 0xbb, 0xcc],
+        };
+        let wire = short.to_bytes();
+        assert_eq!(wire, [0x10, 0x01, 0x0a, 0x25, 0xaa, 0xbb, 0xcc]);
+        assert_eq!(HidppShortPacket::from_bytes(&wire), Some(short));
+        assert_eq!(HidppShortPacket::from_bytes(&wire[..6]), None);
+
+        let mut params = [0u8; 16];
+        for (i, b) in params.iter_mut().enumerate() {
+            *b = (i as u8) + 1;
+        }
+        let long = HidppLongPacket {
+            report_id: 0x11,
+            device_index: 0xff,
+            feature_index: 0x0b,
+            function_id: 0x1,
+            software_id: 0x3,
+            params,
+        };
+        let wire = long.to_bytes();
+        assert_eq!(wire.len(), 20);
+        assert_eq!(&wire[..4], &[0x11, 0xff, 0x0b, 0x13]);
+        assert_eq!(&wire[4..], &params);
+        assert_eq!(HidppLongPacket::from_bytes(&wire), Some(long));
+        assert_eq!(HidppLongPacket::from_bytes(&wire[..19]), None);
     }
 
     #[test]

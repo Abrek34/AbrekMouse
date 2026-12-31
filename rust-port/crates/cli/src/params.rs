@@ -221,7 +221,7 @@ pub fn apply_param(dp: &mut DeviceProfile, key: &str, val: &str) -> Result<Strin
             dp.prof.accel_x.mode = m;
             dp.prof.accel_y.mode = m;
             if m == AccelMode::Lookup && dp.prof.accel_x.length == 0 {
-                eprintln!("WARNING: mode=lookup has no LUT data yet — there is no set-param lut-data key; import a profile that already carries a lookup curve (e.g. `rawaccel-cli export <profile>` output) instead.");
+                eprintln!("WARNING: mode=lookup has no LUT data yet — there is no set-param lut-data key; import a profile that already carries a lookup curve (e.g. `rawaccel-cli-rust export <profile>` output) instead.");
             }
         }
         "gain" => {

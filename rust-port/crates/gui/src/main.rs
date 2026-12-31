@@ -14,30 +14,47 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-/// Socket search order: explicit override, the secure daemon path, then the
-/// legacy Rust daemon paths during the transition.
+/// Socket search order: explicit override, the Rust port's dedicated socket,
+/// then legacy Rust/C++ paths during the transition so an older daemon can
+/// still be reached if no dedicated Rust socket exists.
 fn socket_candidates() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
+    let mut push = |p: std::path::PathBuf| {
+        if !out.contains(&p) { out.push(p); }
+    };
     if let Ok(p) = std::env::var("RAWACCEL_SOCKET") {
-        if !p.is_empty() { out.push(std::path::PathBuf::from(p)); }
+        if !p.is_empty() { push(std::path::PathBuf::from(p)); }
     }
-    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
-        if !rt.is_empty() {
-            let p = std::path::PathBuf::from(&rt).join("rawaccel.sock");
-            if !out.contains(&p) { out.push(p); }
-        }
+    let rt = std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty());
+    if let Some(rt) = &rt {
+        push(std::path::PathBuf::from(rt).join("rawaccel-rust.sock"));
     }
-    let p = std::path::PathBuf::from("/run/rawaccel.sock");
-    if !out.contains(&p) { out.push(p); }
-    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
-        if !rt.is_empty() {
-            let p = std::path::PathBuf::from(&rt).join("rawaccel-rust.sock");
-            if !out.contains(&p) { out.push(p); }
-        }
+    push(std::path::PathBuf::from("/run/rawaccel-rust.sock"));
+    if let Some(rt) = &rt {
+        push(std::path::PathBuf::from(rt).join("rawaccel.sock"));
     }
-    let p = std::path::PathBuf::from("/tmp/rawaccel-rust.sock");
-    if !out.contains(&p) { out.push(p); }
+    push(std::path::PathBuf::from("/run/rawaccel.sock"));
+    push(std::path::PathBuf::from("/tmp/rawaccel-rust.sock"));
     out
+}
+
+/// Verify a system binary before launching/installing it via root pkexec.
+/// Only root-owned regular files that are not group/world-writable qualify;
+/// user-writable binaries from `$HOME/.local/bin` must never be run as root.
+fn safe_root_binary(path: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{path} bulunamadı veya erişilemiyor: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{path} normal bir dosya değil (symlink/aygıt reddedildi)"));
+    }
+    if meta.uid() != 0 {
+        return Err(format!("{path} root kullanıcısına ait değil (uid={})", meta.uid()));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!("{path} grup veya diğer kullanıcılar tarafından yazılabilir"));
+    }
+    Ok(())
 }
 
 fn daemon_send_raw(request: &[u8], timeout: Duration) -> Result<String, String> {
@@ -172,6 +189,29 @@ fn validate_or_err(cfg: &AppConfig) -> Result<(), String> {
             errors.iter().take(10).cloned().collect::<Vec<_>>().join("\n- ")
         ))
     }
+}
+
+/// True when the two axes are identical across every user-editable field.
+/// Used only to seed the "Y = X" checkbox; distinct Y-only values (including
+/// cap.x/cap.y and advanced mode parameters) must not be reported as "same".
+fn accel_axes_equal(a: &AccelArgs, b: &AccelArgs) -> bool {
+    let close = |x: f64, y: f64| (x - y).abs() < 1e-9;
+    a.mode == b.mode
+        && a.gain == b.gain
+        && close(a.acceleration, b.acceleration)
+        && close(a.exponent_classic, b.exponent_classic)
+        && close(a.scale, b.scale)
+        && close(a.exponent_power, b.exponent_power)
+        && close(a.limit, b.limit)
+        && close(a.cap.x, b.cap.x)
+        && close(a.cap.y, b.cap.y)
+        && close(a.input_offset, b.input_offset)
+        && close(a.output_offset, b.output_offset)
+        && close(a.decay_rate, b.decay_rate)
+        && close(a.gamma, b.gamma)
+        && close(a.motivity, b.motivity)
+        && close(a.smooth, b.smooth)
+        && close(a.sync_speed, b.sync_speed)
 }
 
 /// Refuse to overwrite a config file that changed on disk since it was loaded
@@ -441,7 +481,7 @@ StartLimitBurst=10
 [Service]
 Type=simple
 ExecStartPre=-/bin/sh -c 'test -e /dev/uinput || /sbin/modprobe uinput 2>/dev/null'
-ExecStart=/usr/bin/rawaccel-daemon /etc/rawaccel/settings.json
+ExecStart=/usr/bin/rawaccel-daemon-rust /etc/rawaccel/settings.json
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
@@ -474,7 +514,7 @@ SupplementaryGroups=input
 Nice=-10
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=rawaccel
+SyslogIdentifier=rawaccel-rust
 
 [Install]
 WantedBy=multi-user.target
@@ -768,8 +808,6 @@ fn build_ui(app: &Application) {
         if p.exists() {
             p
         } else {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/home/a".into());
-            let p = std::path::PathBuf::from(home).join(".config/rawaccel/settings.json");
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1022,6 +1060,10 @@ fn build_ui(app: &Application) {
 
     let limit = add_spin(&grid, row, "Limit", 0.0, 100.0, 0.05, 1.5, 3,
         "İvmenin ulaşabileceği üst sınır (kazanç limiti). Mouse çok hızlı olsa bile bunun üstüne çıkmaz.\nÇocuk anlatımı: Hızlanmanın tavanı.", &window); row+=1;
+    let cap_x = add_spin(&grid, row, "Cap X", 0.0, 500.0, 1.0, 15.0, 2,
+        "Classic/Power/Jump modlarında hız eşiği (cap.x). Jump modunda adımın başladığı hızdır.", &window); row+=1;
+    let cap_y = add_spin(&grid, row, "Cap Y", 0.0, 100.0, 0.05, 1.5, 3,
+        "Classic/Power/Jump modlarında tavan değeri (cap.y). Jump modunda adım miktarıdır; Limit alanından ayrıdır.", &window); row+=1;
     let offset = add_spin(&grid, row, "Input Offset", 0.0, 500.0, 0.1, 0.0, 2,
         "Bu hızdan önce ivme başlamaz. Küçük/yavaş hareketlerde ivme yok gibi davranır.\nÇocuk anlatımı: Şu kadar hızlı hareket edene kadar ivme uyusun.", &window); row+=1;
     let output_offset = add_spin(&grid, row, "Output Offset", 0.0, 100.0, 0.1, 0.0, 2,
@@ -1113,6 +1155,10 @@ fn build_ui(app: &Application) {
         "Y ekseni input offset.", &window);
     let y_output_offset = add_spin(&y_grid, 6, "Y Output Offset", 0.0, 100.0, 0.1, 0.0, 2,
         "Y ekseni output offset.", &window);
+    let y_cap_x = add_spin(&y_grid, 7, "Y Cap X", 0.0, 500.0, 1.0, 15.0, 2,
+        "Y ekseni cap.x (hız eşiği).", &window);
+    let y_cap_y = add_spin(&y_grid, 8, "Y Cap Y", 0.0, 100.0, 0.05, 1.5, 3,
+        "Y ekseni cap.y (Jump adım miktarı / tavan).", &window);
     y_body.append(&y_grid);
     left.append(&y_box);
 
@@ -1431,18 +1477,35 @@ fn build_ui(app: &Application) {
             let refresh_c3 = refresh_c2.clone();
             status_c2.set_text("Servis kurulumu istendi (pkexec). Şifreyi onaylayın…");
             spawn_worker_to_gtk(move || {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/home/a".into());
-                let pick = |installed: &str, local: String| -> String {
-                    if std::path::Path::new(installed).exists() { installed.to_string() } else { local }
-                };
-                let daemon_src = pick("/usr/bin/rawaccel-daemon", format!("{home}/.local/bin/rawaccel-daemon"));
-                let cli_src = pick("/usr/bin/rawaccel-cli", format!("{home}/.local/bin/rawaccel-cli"));
-                let cfg_src = pick("/etc/rawaccel/settings.json", format!("{home}/.config/rawaccel/settings.json"));
+                // Never copy a user-writable binary from $HOME into /usr/bin
+                // as root.  The service must point at the root-owned binaries
+                // installed by scripts/install.sh; if they are missing or
+                // tampered with, refuse and tell the user how to install.
+                for bin in ["/usr/bin/rawaccel-daemon-rust", "/usr/bin/rawaccel-cli-rust"] {
+                    if let Err(e) = safe_root_binary(bin) {
+                        return format!(
+                            "Servis kurulamadı: {e}. Önce rust-port/scripts/install.sh ile root kurulumunu çalıştırın."
+                        );
+                    }
+                }
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                let unit_tmp = std::env::temp_dir().join(format!("rawaccel-unit-{}-{stamp}.service", std::process::id()));
+                let dir = std::env::temp_dir().join(format!(
+                    "rawaccel-service-{}-{stamp}",
+                    std::process::id()
+                ));
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut b = std::fs::DirBuilder::new();
+                    b.mode(0o700);
+                    if let Err(e) = b.create(&dir) {
+                        return format!("Servis kurulumu: geçici klasör oluşturulamadı: {e}");
+                    }
+                }
+                let unit_tmp = dir.join("rawaccel-rust.service");
+                let cfg_tmp = dir.join("settings.json");
                 {
                     use std::os::unix::fs::OpenOptionsExt;
                     use std::io::Write as _;
@@ -1452,26 +1515,56 @@ fn build_ui(app: &Application) {
                         .mode(0o600)
                         .open(&unit_tmp)
                     {
-                        Ok(mut f) => { let _ = f.write_all(HARDENED_SERVICE_UNIT.as_bytes()); }
+                        Ok(mut f) => {
+                            if let Err(e) = f.write_all(HARDENED_SERVICE_UNIT.as_bytes()) {
+                                let _ = std::fs::remove_dir_all(&dir);
+                                return format!("Servis kurulumu: geçici unit yazılamadı: {e}");
+                            }
+                        }
                         Err(e) => {
+                            let _ = std::fs::remove_dir_all(&dir);
                             return format!("Servis kurulumu: geçici unit yazılamadı: {e}");
                         }
                     }
                 }
+                // If /etc/rawaccel/settings.json is missing, seed it from the
+                // user's existing config (data only, installed root:root 0644)
+                // or from the built-in default.
+                let user_cfg = [
+                    std::env::var("XDG_CONFIG_HOME")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(|d| std::path::PathBuf::from(d).join("rawaccel/settings.json")),
+                    std::env::var("HOME")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(|h| std::path::PathBuf::from(h).join(".config/rawaccel/settings.json")),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|p| p.is_file());
+                let cfg_ok = match user_cfg {
+                    Some(src) => std::fs::copy(&src, &cfg_tmp).is_ok(),
+                    None => save_config(&AppConfig::default(), &cfg_tmp).is_ok(),
+                };
+                if !cfg_ok {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return "Servis kurulumu: başlangıç config dosyası hazırlanamadı.".to_string();
+                }
                 let script = r#"set -e
-install -Dm755 -- "$1" /usr/bin/rawaccel-daemon
-install -Dm755 -- "$2" /usr/bin/rawaccel-cli
-install -Dm644 -- "$4" /usr/lib/systemd/system/rawaccel-rust.service
+install -Dm644 -- "$1" /usr/lib/systemd/system/rawaccel-rust.service
 mkdir -p /etc/rawaccel
-if [ ! -f /etc/rawaccel/settings.json ]; then install -Dm644 -- "$3" /etc/rawaccel/settings.json; fi
+if [ ! -f /etc/rawaccel/settings.json ]; then
+    install -Dm644 -o root -g root -- "$2" /etc/rawaccel/settings.json
+fi
 systemctl daemon-reload
 systemctl enable --now rawaccel-rust.service
 "#;
                 let out = std::process::Command::new("pkexec")
                     .arg("/bin/sh").arg("-c").arg(script).arg("rawaccel-service-install")
-                    .arg(&daemon_src).arg(&cli_src).arg(&cfg_src).arg(&unit_tmp)
+                    .arg(&unit_tmp).arg(&cfg_tmp)
                     .output();
-                let _ = std::fs::remove_file(&unit_tmp);
+                let _ = std::fs::remove_dir_all(&dir);
                 match out {
                     Ok(o) if o.status.success() => "Servis kuruldu ve başlatıldı (rawaccel-rust.service).".to_string(),
                     Ok(o) => {
@@ -1497,7 +1590,7 @@ systemctl enable --now rawaccel-rust.service
         } else { combo.set_active(Some(0)); }
     }
 
-    fn load_selected_into_ui(cfg: &AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry, match_app_entry: &gtk4::Entry) {
+    fn load_selected_into_ui(cfg: &AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, cap_x: &SpinButton, cap_y: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry, match_app_entry: &gtk4::Entry) {
         let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| cfg.active_profile.clone());
         if let Some(p) = cfg.profiles.iter().find(|p| p.name == name).or_else(|| cfg.active_profile()) {
             raw_passthrough.set_active(p.prof.raw_passthrough);
@@ -1510,7 +1603,9 @@ systemctl enable --now rawaccel-rust.service
             exponent.set_value(p.prof.accel_x.exponent_classic);
             scale.set_value(p.prof.accel_x.scale);
             power_exp.set_value(p.prof.accel_x.exponent_power);
-            limit.set_value(p.prof.accel_x.cap.y);
+            limit.set_value(p.prof.accel_x.limit);
+            cap_x.set_value(p.prof.accel_x.cap.x);
+            cap_y.set_value(p.prof.accel_x.cap.y);
             offset.set_value(p.prof.accel_x.input_offset);
             output_offset.set_value(p.prof.accel_x.output_offset);
             gain.set_active(p.prof.accel_x.gain);
@@ -1535,7 +1630,7 @@ systemctl enable --now rawaccel-rust.service
     };
 
     refresh_combo(&profile_combo, &cfg.borrow());
-    load_selected_into_ui(&cfg.borrow(), &profile_combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry, &match_app_entry);
+    load_selected_into_ui(&cfg.borrow(), &profile_combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &cap_x, &cap_y, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry, &match_app_entry);
     {
         let c = cfg.borrow();
         let name = profile_combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
@@ -1549,14 +1644,12 @@ systemctl enable --now rawaccel-rust.service
             y_exponent.set_value(p.prof.accel_y.exponent_classic);
             y_scale.set_value(p.prof.accel_y.scale);
             y_power_exp.set_value(p.prof.accel_y.exponent_power);
-            y_limit.set_value(p.prof.accel_y.limit.max(p.prof.accel_y.cap.y));
+            y_limit.set_value(p.prof.accel_y.limit);
+            y_cap_x.set_value(p.prof.accel_y.cap.x);
+            y_cap_y.set_value(p.prof.accel_y.cap.y);
             y_offset.set_value(p.prof.accel_y.input_offset);
             y_output_offset.set_value(p.prof.accel_y.output_offset);
-            let same = (p.prof.accel_x.acceleration - p.prof.accel_y.acceleration).abs() < 1e-9
-                && (p.prof.accel_x.exponent_classic - p.prof.accel_y.exponent_classic).abs() < 1e-9
-                && (p.prof.accel_x.scale - p.prof.accel_y.scale).abs() < 1e-9
-                && (p.prof.accel_x.exponent_power - p.prof.accel_y.exponent_power).abs() < 1e-9
-                && (p.prof.accel_x.limit - p.prof.accel_y.limit).abs() < 1e-9;
+            let same = accel_axes_equal(&p.prof.accel_x, &p.prof.accel_y);
             y_same.set_active(same);
             y_box.set_visible(!same);
         }
@@ -1573,15 +1666,15 @@ systemctl enable --now rawaccel-rust.service
         let cfg_c = cfg.clone();
         let combo = profile_combo.clone();
         let raw_passthrough = raw_passthrough.clone(); let mode_combo = mode_combo.clone(); let output_dpi = output_dpi.clone(); let rotation = rotation.clone(); let snap = snap.clone();
-        let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
+        let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let cap_x_c = cap_x.clone(); let cap_y_c = cap_y.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
         let decay_rate_c = decay_rate.clone(); let gamma_c = gamma.clone(); let motivity_c = motivity.clone(); let smooth_c = smooth.clone(); let sync_speed_c = sync_speed.clone();
-        let y_accel_c = y_accel.clone(); let y_exponent_c = y_exponent.clone(); let y_scale_c = y_scale.clone(); let y_power_exp_c = y_power_exp.clone(); let y_limit_c = y_limit.clone(); let y_offset_c = y_offset.clone(); let y_output_offset_c = y_output_offset.clone(); let y_same_c2 = y_same.clone(); let y_box_c2 = y_box.clone();
+        let y_accel_c = y_accel.clone(); let y_exponent_c = y_exponent.clone(); let y_scale_c = y_scale.clone(); let y_power_exp_c = y_power_exp.clone(); let y_limit_c = y_limit.clone(); let y_cap_x_c = y_cap_x.clone(); let y_cap_y_c = y_cap_y.clone(); let y_offset_c = y_offset.clone(); let y_output_offset_c = y_output_offset.clone(); let y_same_c2 = y_same.clone(); let y_box_c2 = y_box.clone();
         let classic_box2 = classic_box.clone(); let power_box2 = power_box.clone(); let adv_box2 = adv_box.clone(); let mode_combo2 = mode_combo.clone();
         let device_match_entry_combo = device_match_entry.clone();
         let match_app_entry_combo = match_app_entry.clone();
         profile_combo.connect_changed(move |_| {
             let c = cfg_c.borrow();
-            load_selected_into_ui(&c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_combo, &match_app_entry_combo);
+            load_selected_into_ui(&c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &cap_x_c, &cap_y_c, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_combo, &match_app_entry_combo);
             let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
             if let Some(p) = c.profiles.iter().find(|p| p.name == name).or_else(|| c.active_profile()) {
                 decay_rate_c.set_value(p.prof.accel_x.decay_rate);
@@ -1593,14 +1686,12 @@ systemctl enable --now rawaccel-rust.service
                 y_exponent_c.set_value(p.prof.accel_y.exponent_classic);
                 y_scale_c.set_value(p.prof.accel_y.scale);
                 y_power_exp_c.set_value(p.prof.accel_y.exponent_power);
-                y_limit_c.set_value(p.prof.accel_y.limit.max(p.prof.accel_y.cap.y));
+                y_limit_c.set_value(p.prof.accel_y.limit);
+                y_cap_x_c.set_value(p.prof.accel_y.cap.x);
+                y_cap_y_c.set_value(p.prof.accel_y.cap.y);
                 y_offset_c.set_value(p.prof.accel_y.input_offset);
                 y_output_offset_c.set_value(p.prof.accel_y.output_offset);
-                let same = (p.prof.accel_x.acceleration - p.prof.accel_y.acceleration).abs() < 1e-9
-                    && (p.prof.accel_x.exponent_classic - p.prof.accel_y.exponent_classic).abs() < 1e-9
-                    && (p.prof.accel_x.scale - p.prof.accel_y.scale).abs() < 1e-9
-                    && (p.prof.accel_x.exponent_power - p.prof.accel_y.exponent_power).abs() < 1e-9
-                    && (p.prof.accel_x.limit - p.prof.accel_y.limit).abs() < 1e-9;
+                let same = accel_axes_equal(&p.prof.accel_x, &p.prof.accel_y);
                 y_same_c2.set_active(same);
                 y_box_c2.set_visible(!same);
             }
@@ -1649,7 +1740,7 @@ systemctl enable --now rawaccel-rust.service
         });
     }
 
-    let apply_ui_to_cfg = |c: &mut AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry, decay_rate: &SpinButton, gamma: &SpinButton, motivity: &SpinButton, smooth: &SpinButton, sync_speed: &SpinButton, y_same: &CheckButton, y_accel: &SpinButton, y_exponent: &SpinButton, y_scale: &SpinButton, y_power_exp: &SpinButton, y_limit: &SpinButton, y_offset: &SpinButton, y_output_offset: &SpinButton, match_app_entry: &gtk4::Entry| {
+    let apply_ui_to_cfg = |c: &mut AppConfig, combo: &ComboBoxText, raw_passthrough: &CheckButton, mode_combo: &ComboBoxText, output_dpi: &SpinButton, rotation: &SpinButton, snap: &SpinButton, accel: &SpinButton, exponent: &SpinButton, scale: &SpinButton, power_exp: &SpinButton, limit: &SpinButton, cap_x: &SpinButton, cap_y: &SpinButton, offset: &SpinButton, output_offset: &SpinButton, gain: &CheckButton, speed_min: &SpinButton, speed_max: &SpinButton, device_match_entry: &gtk4::Entry, decay_rate: &SpinButton, gamma: &SpinButton, motivity: &SpinButton, smooth: &SpinButton, sync_speed: &SpinButton, y_same: &CheckButton, y_accel: &SpinButton, y_exponent: &SpinButton, y_scale: &SpinButton, y_power_exp: &SpinButton, y_limit: &SpinButton, y_cap_x: &SpinButton, y_cap_y: &SpinButton, y_offset: &SpinButton, y_output_offset: &SpinButton, match_app_entry: &gtk4::Entry| {
         let name = combo.active_text().map(|s| s.to_string()).unwrap_or_else(|| c.active_profile.clone());
         c.active_profile = name.clone();
         if let Some(p) = c.profiles.iter_mut().find(|p| p.name == name) {
@@ -1668,7 +1759,8 @@ systemctl enable --now rawaccel-rust.service
                 a.scale = scale.value();
                 a.exponent_power = power_exp.value();
                 a.limit = limit.value();
-                a.cap.y = limit.value();
+                a.cap.x = cap_x.value();
+                a.cap.y = cap_y.value();
                 a.input_offset = offset.value();
                 a.output_offset = output_offset.value();
                 a.gain = gain.is_active();
@@ -1688,15 +1780,14 @@ systemctl enable --now rawaccel-rust.service
                 a.scale = y_scale.value();
                 a.exponent_power = y_power_exp.value();
                 a.limit = y_limit.value();
-                a.cap.y = y_limit.value();
+                a.cap.x = y_cap_x.value();
+                a.cap.y = y_cap_y.value();
                 a.input_offset = y_offset.value();
                 a.output_offset = y_output_offset.value();
-                a.gain = gain.is_active();
-                a.decay_rate = decay_rate.value();
-                a.gamma = gamma.value();
-                a.motivity = motivity.value();
-                a.smooth = smooth.value();
-                a.sync_speed = sync_speed.value();
+                // Keep Y's existing gain/decay_rate/gamma/motivity/smooth/
+                // sync_speed values.  These controls exist only for X; copying
+                // them here silently destroyed asymmetric profiles imported
+                // from JSON/CLI on the first save.
                 a.mode = mode;
             }
             p.prof.speed_min = speed_min.value();
@@ -1710,68 +1801,96 @@ systemctl enable --now rawaccel-rust.service
     {
         let cfg_c = cfg.clone(); let combo = profile_combo.clone(); let status_c = status.clone(); let path_c = path.clone();
         let raw_passthrough = raw_passthrough.clone(); let mode_combo = mode_combo.clone(); let output_dpi = output_dpi.clone(); let rotation = rotation.clone(); let snap = snap.clone();
-        let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
+        let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let cap_x_s = cap_x.clone(); let cap_y_s = cap_y.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
         let device_match_entry_save = device_match_entry.clone();
         let match_app_entry_save = match_app_entry.clone();
         let load_err_save = load_error.clone();
         let mtime_save = loaded_mtime.clone();
         let decay_rate_s = decay_rate.clone(); let gamma_s = gamma.clone(); let motivity_s = motivity.clone(); let smooth_s = smooth.clone(); let sync_speed_s = sync_speed.clone(); let y_same_s = y_same.clone();
-        let y_accel_s = y_accel.clone(); let y_exponent_s = y_exponent.clone(); let y_scale_s = y_scale.clone(); let y_power_exp_s = y_power_exp.clone(); let y_limit_s = y_limit.clone(); let y_offset_s = y_offset.clone(); let y_output_offset_s = y_output_offset.clone();
+        let y_accel_s = y_accel.clone(); let y_exponent_s = y_exponent.clone(); let y_scale_s = y_scale.clone(); let y_power_exp_s = y_power_exp.clone(); let y_limit_s = y_limit.clone(); let y_cap_x_s = y_cap_x.clone(); let y_cap_y_s = y_cap_y.clone(); let y_offset_s = y_offset.clone(); let y_output_offset_s = y_output_offset.clone();
         btn_save.connect_clicked(move |_| {
-            let mut c = cfg_c.borrow_mut();
-            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_save, &decay_rate_s, &gamma_s, &motivity_s, &smooth_s, &sync_speed_s, &y_same_s, &y_accel_s, &y_exponent_s, &y_scale_s, &y_power_exp_s, &y_limit_s, &y_offset_s, &y_output_offset_s, &match_app_entry_save);
             if let Some(err) = load_err_save.borrow().as_ref() {
-                drop(c);
                 status_c.set_text(&format!("❌ Kaydedilmedi: config yükleme hatası çözülmedi ({err}). Önce Yükle'ye basın."));
                 return;
             }
-            match stale_config_check(&path_c, &mtime_save) {
-                Err(msg) => { drop(c); status_c.set_text(&format!("❌ {msg}")); return; }
-                Ok(()) => {}
-            }
-            let save_res = save_config_secure(&c, &path_c);
-            drop(c);
-            match save_res {
-                Ok(msg) => {
-                    *mtime_save.borrow_mut() = std::fs::metadata(&path_c).ok().and_then(|m| m.modified().ok());
-                    status_c.set_text(&format!("✅ {msg}"));
+            let snapshot = {
+                let mut c = cfg_c.borrow_mut();
+                apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &cap_x_s, &cap_y_s, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_save, &decay_rate_s, &gamma_s, &motivity_s, &smooth_s, &sync_speed_s, &y_same_s, &y_accel_s, &y_exponent_s, &y_scale_s, &y_power_exp_s, &y_limit_s, &y_cap_x_s, &y_cap_y_s, &y_offset_s, &y_output_offset_s, &match_app_entry_save);
+                match stale_config_check(&path_c, &mtime_save) {
+                    Err(msg) => { drop(c); status_c.set_text(&format!("❌ {msg}")); return; }
+                    Ok(()) => {}
                 }
-                Err(e) => status_c.set_text(&format!("❌ Kaydetme hatası: {e}")),
-            }
+                c.clone()
+            };
+            status_c.set_text("Kaydediliyor…");
+            let status_w = status_c.clone();
+            let path_work = path_c.clone();
+            let path_cb = path_c.clone();
+            let mtime_cb = mtime_save.clone();
+            spawn_worker_to_gtk(
+                move || match save_config_secure(&snapshot, &path_work) {
+                    Ok(msg) => format!("OK:{msg}"),
+                    Err(e) => format!("ERR:{e}"),
+                },
+                move |res| {
+                    if let Some(msg) = res.strip_prefix("OK:") {
+                        *mtime_cb.borrow_mut() = std::fs::metadata(&path_cb).ok().and_then(|m| m.modified().ok());
+                        status_w.set_text(&format!("✅ {msg}"));
+                    } else if let Some(e) = res.strip_prefix("ERR:") {
+                        status_w.set_text(&format!("❌ Kaydetme hatası: {e}"));
+                    } else {
+                        status_w.set_text(&format!("❌ Kaydetme hatası: {res}"));
+                    }
+                },
+            );
         });
     }
 
     {
         let cfg_c = cfg.clone(); let combo = profile_combo.clone(); let status_c = status.clone(); let path_c = path.clone();
         let raw_passthrough = raw_passthrough.clone(); let mode_combo = mode_combo.clone(); let output_dpi = output_dpi.clone(); let rotation = rotation.clone(); let snap = snap.clone();
-        let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
+        let accel = accel.clone(); let exponent = exponent.clone(); let scale = scale.clone(); let power_exp = power_exp.clone(); let limit = limit.clone(); let cap_x_a = cap_x.clone(); let cap_y_a = cap_y.clone(); let offset = offset.clone(); let output_offset = output_offset.clone(); let gain = gain.clone(); let speed_min = speed_min.clone(); let speed_max = speed_max.clone();
         let device_match_entry_apply = device_match_entry.clone();
         let match_app_entry_apply = match_app_entry.clone();
         let load_err_apply = load_error.clone();
         let mtime_apply = loaded_mtime.clone();
         let decay_rate_a = decay_rate.clone(); let gamma_a = gamma.clone(); let motivity_a = motivity.clone(); let smooth_a = smooth.clone(); let sync_speed_a = sync_speed.clone(); let y_same_a = y_same.clone();
-        let y_accel_a = y_accel.clone(); let y_exponent_a = y_exponent.clone(); let y_scale_a = y_scale.clone(); let y_power_exp_a = y_power_exp.clone(); let y_limit_a = y_limit.clone(); let y_offset_a = y_offset.clone(); let y_output_offset_a = y_output_offset.clone();
+        let y_accel_a = y_accel.clone(); let y_exponent_a = y_exponent.clone(); let y_scale_a = y_scale.clone(); let y_power_exp_a = y_power_exp.clone(); let y_limit_a = y_limit.clone(); let y_cap_x_a = y_cap_x.clone(); let y_cap_y_a = y_cap_y.clone(); let y_offset_a = y_offset.clone(); let y_output_offset_a = y_output_offset.clone();
         btn_apply.connect_clicked(move |_| {
-            let mut c = cfg_c.borrow_mut();
-            apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_apply, &decay_rate_a, &gamma_a, &motivity_a, &smooth_a, &sync_speed_a, &y_same_a, &y_accel_a, &y_exponent_a, &y_scale_a, &y_power_exp_a, &y_limit_a, &y_offset_a, &y_output_offset_a, &match_app_entry_apply);
             if let Some(err) = load_err_apply.borrow().as_ref() {
-                drop(c);
                 status_c.set_text(&format!("❌ Uygulanmadı: config yükleme hatası çözülmedi ({err}). Önce Yükle'ye basın."));
                 return;
             }
-            match stale_config_check(&path_c, &mtime_apply) {
-                Err(msg) => { drop(c); status_c.set_text(&format!("❌ {msg}")); return; }
-                Ok(()) => {}
-            }
-            let save_res = save_config_secure(&c, &path_c);
-            drop(c);
-            match save_res {
-                Ok(msg) => {
-                    *mtime_apply.borrow_mut() = std::fs::metadata(&path_c).ok().and_then(|m| m.modified().ok());
-                    status_c.set_text(&format!("✅ {msg}"));
+            let snapshot = {
+                let mut c = cfg_c.borrow_mut();
+                apply_ui_to_cfg(&mut c, &combo, &raw_passthrough, &mode_combo, &output_dpi, &rotation, &snap, &accel, &exponent, &scale, &power_exp, &limit, &cap_x_a, &cap_y_a, &offset, &output_offset, &gain, &speed_min, &speed_max, &device_match_entry_apply, &decay_rate_a, &gamma_a, &motivity_a, &smooth_a, &sync_speed_a, &y_same_a, &y_accel_a, &y_exponent_a, &y_scale_a, &y_power_exp_a, &y_limit_a, &y_cap_x_a, &y_cap_y_a, &y_offset_a, &y_output_offset_a, &match_app_entry_apply);
+                match stale_config_check(&path_c, &mtime_apply) {
+                    Err(msg) => { drop(c); status_c.set_text(&format!("❌ {msg}")); return; }
+                    Ok(()) => {}
                 }
-                Err(e) => status_c.set_text(&format!("❌ Kaydetme hatası: {e}")),
-            }
+                c.clone()
+            };
+            status_c.set_text("Uygulanıyor…");
+            let status_w = status_c.clone();
+            let path_work = path_c.clone();
+            let path_cb = path_c.clone();
+            let mtime_cb = mtime_apply.clone();
+            spawn_worker_to_gtk(
+                move || match save_config_secure(&snapshot, &path_work) {
+                    Ok(msg) => format!("OK:{msg}"),
+                    Err(e) => format!("ERR:{e}"),
+                },
+                move |res| {
+                    if let Some(msg) = res.strip_prefix("OK:") {
+                        *mtime_cb.borrow_mut() = std::fs::metadata(&path_cb).ok().and_then(|m| m.modified().ok());
+                        status_w.set_text(&format!("✅ {msg}"));
+                    } else if let Some(e) = res.strip_prefix("ERR:") {
+                        status_w.set_text(&format!("❌ Kaydetme hatası: {e}"));
+                    } else {
+                        status_w.set_text(&format!("❌ Kaydetme hatası: {res}"));
+                    }
+                },
+            );
         });
     }
 
@@ -1779,18 +1898,24 @@ systemctl enable --now rawaccel-rust.service
         let status_c = status.clone(); let path_c = path.clone();
         btn_start_daemon.connect_clicked(move |_| {
             let path = path_c.clone();
-            std::thread::spawn(move || {
-                let daemon_bin = if std::path::Path::new("/usr/bin/rawaccel-daemon").exists() {
-                    "/usr/bin/rawaccel-daemon".to_string()
-                } else {
-                    std::env::var("HOME").unwrap_or_else(|_| "/home/a".into()) + "/.local/bin/rawaccel-daemon"
-                };
-                let _ = std::process::Command::new("pkexec")
+            let status_w = status_c.clone();
+            status_c.set_text("Daemon başlatma istendi (pkexec)…");
+            spawn_worker_to_gtk(move || {
+                let daemon_bin = "/usr/bin/rawaccel-daemon-rust";
+                if let Err(e) = safe_root_binary(daemon_bin) {
+                    return format!(
+                        "Daemon başlatılamadı: {e}. Önce rust-port/scripts/install.sh ile root kurulumunu yapın."
+                    );
+                }
+                match std::process::Command::new("pkexec")
                     .arg(daemon_bin)
-                    .arg(path.to_string_lossy().to_string())
-                    .spawn();
-            });
-            status_c.set_text("Daemon başlatma istendi (pkexec). Şifre penceresi çıkabilir.");
+                    .arg(&path)
+                    .spawn()
+                {
+                    Ok(_) => "Daemon başlatma istendi (pkexec). Şifre penceresi çıkabilir.".to_string(),
+                    Err(e) => format!("pkexec çalıştırılamadı: {e}"),
+                }
+            }, move |msg| status_w.set_text(&msg));
         });
     }
 
@@ -2234,7 +2359,6 @@ systemctl enable --now rawaccel-rust.service
         let path_c = io_path.clone();
         let combo = profile_combo.clone();
         let status_c = status.clone();
-        let load_err_c = load_error.clone();
         btn_import_cfg.connect_clicked(move |_| {
             let in_path = path_c.text().trim().to_string();
             if in_path.is_empty() {
@@ -2246,7 +2370,9 @@ systemctl enable --now rawaccel-rust.service
                     let mut c = cfg_c.borrow_mut();
                     match import_profiles_from_text(&mut c, &text) {
                         Ok(n) => {
-                            *load_err_c.borrow_mut() = None;
+                            // Never clear load_error here: importing into the
+                            // in-memory fallback config must not unlock saving
+                            // over a corrupt/unreadable file on disk.
                             combo.set_active(None);
                             refresh_combo(&combo, &c);
                             status_c.set_text(&format!(

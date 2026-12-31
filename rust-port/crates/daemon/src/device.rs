@@ -256,10 +256,7 @@ fn is_physical_mouse(dev: &Device, name: &str) -> bool {
         })
         .unwrap_or(false);
     let key_count = keys.map(|k| k.iter().count()).unwrap_or(0);
-    if !has_mouse_btn && key_count > 20 {
-        return false;
-    }
-    true
+    !(!has_mouse_btn && key_count > 20)
 }
 
 /// Enumerate physical mouse candidates under `/dev/input/event*`.

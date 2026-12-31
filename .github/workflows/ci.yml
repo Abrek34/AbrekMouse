@@ -229,3 +229,44 @@ jobs:
             echo "::error::Perf gate FAIL (exit $BENCH_RC)"
             exit $BENCH_RC
           fi
+
+  rust-port:
+    name: Rust port (test + clippy + builds)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: rust-port
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libevdev-dev
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust-port -> target
+            rust-port/crates/gui -> target
+
+      - name: cargo test (workspace)
+        run: cargo test --workspace
+
+      - name: cargo clippy (workspace, warnings denied)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo clippy (GUI, warnings denied)
+        run: cargo clippy --manifest-path crates/gui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Release build (daemon/CLI) and GUI check
+        run: |
+          cargo build --release -p rawaccel-core -p rawaccel-cli -p rawaccel-daemon
+          cargo check --manifest-path crates/gui/Cargo.toml

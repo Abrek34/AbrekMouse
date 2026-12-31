@@ -7,35 +7,27 @@ use std::time::Duration;
 /// then the legacy Rust daemon paths during the transition.
 pub fn socket_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
     if let Ok(p) = std::env::var("RAWACCEL_SOCKET") {
         if !p.is_empty() {
-            out.push(PathBuf::from(p));
+            push(PathBuf::from(p));
         }
     }
-    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
-        if !rt.is_empty() {
-            let p = PathBuf::from(&rt).join("rawaccel.sock");
-            if !out.contains(&p) {
-                out.push(p);
-            }
-        }
+    let rt = std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty());
+    if let Some(rt) = &rt {
+        push(PathBuf::from(rt).join("rawaccel-rust.sock"));
     }
-    let p = PathBuf::from("/run/rawaccel.sock");
-    if !out.contains(&p) {
-        out.push(p);
+    push(PathBuf::from("/run/rawaccel-rust.sock"));
+    // Transitional compatibility with older Rust daemons and the C++ port.
+    if let Some(rt) = &rt {
+        push(PathBuf::from(rt).join("rawaccel.sock"));
     }
-    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
-        if !rt.is_empty() {
-            let p = PathBuf::from(&rt).join("rawaccel-rust.sock");
-            if !out.contains(&p) {
-                out.push(p);
-            }
-        }
-    }
-    let p = PathBuf::from("/tmp/rawaccel-rust.sock");
-    if !out.contains(&p) {
-        out.push(p);
-    }
+    push(PathBuf::from("/run/rawaccel.sock"));
+    push(PathBuf::from("/tmp/rawaccel-rust.sock"));
     out
 }
 

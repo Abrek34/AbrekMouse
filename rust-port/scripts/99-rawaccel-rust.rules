@@ -7,7 +7,7 @@
 #                        lift-off distance / battery) from the GUI and CLI
 #
 # The systemd service runs as root, so these rules mainly matter for running
-# rawaccel-daemon manually as an 'input' group member and for GUI/CLI HID++
+# rawaccel-daemon-rust manually as an 'input' group member and for GUI/CLI HID++
 # access.  After installing them, add yourself to 'input' and re-login:
 #   sudo usermod -aG input "$USER"
 

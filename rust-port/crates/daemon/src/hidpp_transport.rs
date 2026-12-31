@@ -7,6 +7,7 @@ use rawaccel_core::logitech::{
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -29,10 +30,73 @@ pub struct HidppTransport {
     metadata_cache: HashMap<u8, Vec<HidppFeatureMetadata>>,
 }
 
+/// Only real `/dev/hidrawN` character devices are accepted.  This prevents a
+/// privileged caller (IPC runs in the root daemon) from redirecting HID++
+/// writes to an arbitrary path such as `/tmp/victim`, `/dev/sda`, or a symlink.
+fn validate_hidraw_path(path: &Path) -> std::io::Result<()> {
+    let invalid = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    if path.parent() != Some(Path::new("/dev")) {
+        return Err(invalid("hidraw path must be /dev/hidrawN"));
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| invalid("hidraw path must be /dev/hidrawN"))?;
+    let Some(num) = name.strip_prefix("hidraw") else {
+        return Err(invalid("hidraw path must be /dev/hidrawN"));
+    };
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid("hidraw path must be /dev/hidrawN"));
+    }
+    Ok(())
+}
+
+/// HID++ 2.0 error reply layout:
+/// `[report, device, 0xFF, failed_feature_index, function<<4|sw, error]`.
+/// The software id lives in byte 4 (byte 3 is the feature index), so checking
+/// byte 3 & 0x0F mismatched errors for most feature indices.
+fn is_feature_error(
+    buf: &[u8],
+    device_index: u8,
+    feature_index: u8,
+    function: u8,
+    sw: u8,
+) -> bool {
+    buf.len() >= 6
+        && buf[1] == device_index
+        && buf[2] == 0xFF
+        && buf[3] == feature_index
+        && buf[4] == ((function << 4) | (sw & 0x0F))
+}
+
 impl HidppTransport {
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let path_str = path.as_ref().to_string_lossy().to_string();
-        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let path = path.as_ref();
+        validate_hidraw_path(path)?;
+        let path_str = path.to_string_lossy().to_string();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_char_device() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "hidraw path is not a character device",
+            ));
+        }
+        let info = hidraw_devinfo(file.as_raw_fd()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "HIDIOCGRAWINFO failed; not a usable hidraw endpoint",
+            )
+        })?;
+        if (info.vendor as u16) != 0x046d {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "hidraw device is not a Logitech (046d) HID++ endpoint",
+            ));
+        }
         Ok(Self {
             file,
             path: path_str,
@@ -195,11 +259,17 @@ impl HidppTransport {
             if buf[1] != device_index {
                 continue;
             }
-            // HID++ 2.0 error frame: feature index 0xFF/0x8F.
-            if buf[2] == 0xFF || buf[2] == 0x8F {
-                if (buf[3] & 0x0F) == sw {
+            // HID++ 2.0 error frame: byte 2 = 0xFF, byte 3 repeats the
+            // failed feature index, byte 4 repeats (function << 4 | sw id)
+            // and byte 5 is the error code.  HID++ 1.0 0x8F frames belong to
+            // register reads and are ignored here.
+            if buf[2] == 0xFF {
+                if is_feature_error(&buf[..n], device_index, feature_index, function, sw) {
                     return Ok(None);
                 }
+                continue;
+            }
+            if buf[2] == 0x8F {
                 continue;
             }
             if buf[2] != feature_index
@@ -377,10 +447,17 @@ impl HidppTransport {
             if buf[0] != REPORT_ID_SHORT && buf[0] != REPORT_ID_LONG {
                 continue;
             }
-            if buf[2] == 0xFF || buf[2] == 0x8F {
-                if buf[1] == target {
+            // HID++ 1.0 error replies mirror the failed request's sub-id and
+            // register address: [report, target, 0x8F, 0x81, RR, error].
+            // Only treat an error as fatal when it answers this request;
+            // unrelated HID++ 2.0 errors on the shared hidraw are noise.
+            if buf[2] == 0x8F {
+                if buf[1] == target && buf[3] == req[2] && buf[4] == req[3] {
                     return Ok(None);
                 }
+                continue;
+            }
+            if buf[2] == 0xFF {
                 continue;
             }
             if buf[1] != target || buf[2] != req[2] || buf[3] != req[3] {
@@ -757,8 +834,10 @@ impl HidppTransport {
             (y & 0xFF) as u8,
             distance as u8,
         ];
-        disable_onboard_profiles(self, target)?;
-        Ok(self.request_feature(target, fi, 0x06, &params, ms(700))?.is_some())
+        let onboard = disable_onboard_profiles(self, target)?;
+        let res = self.request_feature(target, fi, 0x06, &params, ms(700));
+        restore_onboard_profiles(self, target, onboard);
+        Ok(res?.is_some())
     }
 
     /// Read receiver pairing slots (HID++ 1.0 register 0x02B5), read-only.
@@ -982,7 +1061,12 @@ pub struct HidppDeviceStatus {
 
 fn open_with_info(path: &str) -> std::io::Result<(HidppTransport, HidrawDevInfo)> {
     let t = HidppTransport::open(path)?;
-    let info = hidraw_devinfo(t.fd()).unwrap_or_default();
+    let info = hidraw_devinfo(t.fd()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "HIDIOCGRAWINFO failed; not a usable hidraw endpoint",
+        )
+    })?;
     Ok((t, info))
 }
 
@@ -1193,22 +1277,79 @@ fn read_extended_rate_info(
     Ok((None, supported))
 }
 
-fn disable_onboard_profiles(t: &mut HidppTransport, idx: u8) -> std::io::Result<()> {
+/// Tracks a temporary onboard-mode disable so every write path can restore
+/// the user's original mode, including when the host write itself fails.
+struct OnboardGuardState {
+    feature_index: Option<u8>,
+    restore: bool,
+    prior_known: bool,
+}
+
+fn disable_onboard_profiles(
+    t: &mut HidppTransport,
+    idx: u8,
+) -> std::io::Result<OnboardGuardState> {
     let Ok(Some(fi)) = t.resolve_feature(idx, HidppFeature::OnboardProfiles, ms(300)) else {
-        return Ok(());
+        return Ok(OnboardGuardState {
+            feature_index: None,
+            restore: false,
+            prior_known: true,
+        });
     };
     // fn 2 (0x20): read enabled state; 0x01 = an onboard profile is active.
     // Absence of a reply is not proof that it is off (PRO X 2 does not reply
     // to the read), so fall through and send the idempotent disable write.
-    let active = match t.request_feature(idx, fi, 0x2, &[], ms(450))? {
-        Some(p) if !p.is_empty() => p[0] == 0x01,
-        _ => true,
+    let (active, prior_known) = match t.request_feature(idx, fi, 0x2, &[], ms(450))? {
+        Some(p) if !p.is_empty() => (p[0] == 0x01, true),
+        _ => (true, false),
     };
-    if active {
-        // fn 1 (0x10), param 0x02 = Onboard Mode OFF.
-        let _ = t.request_feature(idx, fi, 0x1, &[0x02], ms(700))?;
+    if !active {
+        return Ok(OnboardGuardState {
+            feature_index: Some(fi),
+            restore: false,
+            prior_known,
+        });
     }
-    Ok(())
+    // fn 1 (0x10), param 0x02 = Onboard Mode OFF.
+    let disabled = match t.request_feature(idx, fi, 0x1, &[0x02], ms(700)) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => return Err(e),
+    };
+    Ok(OnboardGuardState {
+        feature_index: Some(fi),
+        restore: disabled,
+        prior_known,
+    })
+}
+
+fn restore_onboard_profiles(t: &mut HidppTransport, idx: u8, state: OnboardGuardState) {
+    if !state.restore {
+        return;
+    }
+    let Some(fi) = state.feature_index else {
+        return;
+    };
+    // fn 1 (0x10), param 0x01 = Onboard Mode ON (the device's normal mode).
+    match t.request_feature(idx, fi, 0x1, &[0x01], ms(500)) {
+        Ok(Some(_)) => {
+            if state.prior_known {
+                eprintln!(
+                    "[rawaccel] HID++ device index {idx}: onboard profile mode restored (ON) after host write"
+                );
+            } else {
+                eprintln!(
+                    "[rawaccel] HID++ device index {idx}: onboard state was unreadable; restored ON after host write"
+                );
+            }
+        }
+        Ok(None) => eprintln!(
+            "[rawaccel] WARN: HID++ device index {idx}: failed to restore onboard profile mode after host write"
+        ),
+        Err(e) => eprintln!(
+            "[rawaccel] WARN: HID++ device index {idx}: failed to restore onboard profile mode: {e}"
+        ),
+    }
 }
 
 /// Read receiver pairing slots for a receiver hidraw node.  Returns an empty
@@ -1316,7 +1457,6 @@ pub fn set_dpi_at(path: &str, dpi: u16, target: Option<u8>) -> std::io::Result<b
             None => return Ok(false),
         },
     };
-    disable_onboard_profiles(&mut t, idx)?;
 
     if let Some(fi) = t.resolve_feature(idx, HidppFeature::ExtendedAdjustableDpi, ms(450))? {
         let levels = read_ext_dpi_levels(&mut t, idx, fi)?;
@@ -1346,8 +1486,10 @@ pub fn set_dpi_at(path: &str, dpi: u16, target: Option<u8>) -> std::io::Result<b
             (dpi & 0xFF) as u8,
             lod_param,
         ];
-        let ok = t.request_feature(idx, fi, 0x6, &params, ms(700))?.is_some();
-        return Ok(ok);
+        let onboard = disable_onboard_profiles(&mut t, idx)?;
+        let res = t.request_feature(idx, fi, 0x6, &params, ms(700));
+        restore_onboard_profiles(&mut t, idx, onboard);
+        return Ok(res?.is_some());
     }
     if let Some(fi) = t.resolve_feature(idx, HidppFeature::AdjustableDpi, ms(450))? {
         let levels = read_legacy_dpi_levels(&mut t, idx, fi)?;
@@ -1355,8 +1497,10 @@ pub fn set_dpi_at(path: &str, dpi: u16, target: Option<u8>) -> std::io::Result<b
             return Ok(false);
         }
         let params = [0u8, (dpi >> 8) as u8, (dpi & 0xFF) as u8];
-        let ok = t.request_feature(idx, fi, 0x3, &params, ms(700))?.is_some();
-        return Ok(ok);
+        let onboard = disable_onboard_profiles(&mut t, idx)?;
+        let res = t.request_feature(idx, fi, 0x3, &params, ms(700));
+        restore_onboard_profiles(&mut t, idx, onboard);
+        return Ok(res?.is_some());
     }
     Ok(false)
 }
@@ -1370,7 +1514,6 @@ fn set_report_rate_hz_path(path: &str, hz: u32, target: Option<u8>) -> std::io::
             None => return Ok(false),
         },
     };
-    disable_onboard_profiles(&mut t, idx)?;
 
     // Extended Adjustable Report Rate (0x8061) first: supports 125..8000 Hz.
     if let Some(fi) =
@@ -1382,7 +1525,10 @@ fn set_report_rate_hz_path(path: &str, hz: u32, target: Option<u8>) -> std::io::
                     let mask = u16::from_be_bytes([supported[0], supported[1]]);
                     if (mask & (1u16 << code)) != 0 {
                         let params = [code, 0, 0];
-                        if t.request_feature(idx, fi, 0x3, &params, ms(700))?.is_some() {
+                        let onboard = disable_onboard_profiles(&mut t, idx)?;
+                        let res = t.request_feature(idx, fi, 0x3, &params, ms(700));
+                        restore_onboard_profiles(&mut t, idx, onboard);
+                        if res?.is_some() {
                             return Ok(true);
                         }
                     }
@@ -1396,9 +1542,12 @@ fn set_report_rate_hz_path(path: &str, hz: u32, target: Option<u8>) -> std::io::
         if let Some(code) = hz_to_rate_code(false, hz) {
             if let Some(supported) = t.request_feature(idx, fi, 0x0, &[], ms(450))? {
                 if let Some(&mask) = supported.first() {
-                    if ((mask >> (code - 1)) & 0x01) != 0 {
+                    if code > 0 && ((mask >> (code - 1)) & 0x01) != 0 {
                         let params = [code, 0, 0];
-                        if t.request_feature(idx, fi, 0x2, &params, ms(700))?.is_some() {
+                        let onboard = disable_onboard_profiles(&mut t, idx)?;
+                        let res = t.request_feature(idx, fi, 0x2, &params, ms(700));
+                        restore_onboard_profiles(&mut t, idx, onboard);
+                        if res?.is_some() {
                             return Ok(true);
                         }
                     }
@@ -1425,32 +1574,24 @@ fn set_lift_off_distance_path(
     t.set_lift_off_distance(distance, idx)
 }
 
-pub fn set_lift_off_distance_any(
+/// Set LOD on one explicitly selected `/dev/hidrawN` node.  No fallback to
+/// other hidraw nodes: choosing a different node could silently program a
+/// different mouse (or a receiver shell) than the one the user selected.
+pub fn set_lift_off_distance_at(
     path: &str,
     distance: HidppLiftOffDistance,
     target: Option<u8>,
 ) -> std::io::Result<bool> {
-    if matches!(set_lift_off_distance_path(path, distance, target), Ok(true)) {
-        return Ok(true);
-    }
-    for p in alternate_logitech_paths(path) {
-        if matches!(set_lift_off_distance_path(&p, distance, target), Ok(true)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    set_lift_off_distance_path(path, distance, target)
 }
 
-pub fn set_report_rate_hz_any(path: &str, hz: u32, target: Option<u8>) -> std::io::Result<bool> {
-    if matches!(set_report_rate_hz_path(path, hz, target), Ok(true)) {
-        return Ok(true);
-    }
-    for p in alternate_logitech_paths(path) {
-        if matches!(set_report_rate_hz_path(&p, hz, target), Ok(true)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Set report rate on one explicitly selected `/dev/hidrawN` node.
+pub fn set_report_rate_hz_at(
+    path: &str,
+    hz: u32,
+    target: Option<u8>,
+) -> std::io::Result<bool> {
+    set_report_rate_hz_path(path, hz, target)
 }
 
 pub fn set_report_rate_ms(path: &str, ms_target: u8) -> std::io::Result<bool> {
@@ -1469,57 +1610,6 @@ pub fn set_report_rate_ms_at(
         return Ok(false);
     };
     set_report_rate_hz_path(path, hz, target)
-}
-
-fn alternate_logitech_paths(first: &str) -> Vec<String> {
-    scan_logitech_hidraw()
-        .into_iter()
-        .map(|(p, _)| p)
-        .filter(|p| p != first)
-        .collect()
-}
-
-/// Like `set_dpi`, but if the selected hidraw node cannot reach the mouse
-/// (e.g. a receiver shell interface that rejects HID++ with EPIPE), try the
-/// other Logitech hidraw nodes exposed by the daemon.
-pub fn set_dpi_any(path: &str, dpi: u16) -> std::io::Result<bool> {
-    set_dpi_at_any(path, dpi, None)
-}
-
-pub fn set_dpi_at_any(path: &str, dpi: u16, target: Option<u8>) -> std::io::Result<bool> {
-    if matches!(set_dpi_at(path, dpi, target), Ok(true)) {
-        return Ok(true);
-    }
-    for p in alternate_logitech_paths(path) {
-        if matches!(set_dpi_at(&p, dpi, target), Ok(true)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-pub fn set_report_rate_ms_any(path: &str, ms_target: u8, target: Option<u8>) -> std::io::Result<bool> {
-    if matches!(set_report_rate_ms_at(path, ms_target, target), Ok(true)) {
-        return Ok(true);
-    }
-    for p in alternate_logitech_paths(path) {
-        if matches!(set_report_rate_ms_at(&p, ms_target, target), Ok(true)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-pub fn query_battery_any(path: &str) -> std::io::Result<Option<(u8, u8)>> {
-    if let Ok(Some(v)) = query_battery(path) {
-        return Ok(Some(v));
-    }
-    for p in alternate_logitech_paths(path) {
-        if let Ok(Some(v)) = query_battery(&p) {
-            return Ok(Some(v));
-        }
-    }
-    Ok(None)
 }
 
 pub fn query_battery(path: &str) -> std::io::Result<Option<(u8, u8)>> {
@@ -1569,4 +1659,38 @@ pub fn query_battery(path: &str) -> std::io::Result<Option<(u8, u8)>> {
         }
     }
     Ok(None)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidraw_path_validation_rejects_arbitrary_files() {
+        for bad in [
+            "/tmp/victim",
+            "/etc/passwd",
+            "/dev/null",
+            "/dev/hidraw",
+            "/dev/hidrawx",
+            "/dev/hidraw0/extra",
+            "/dev/../tmp/victim",
+        ] {
+            let err = HidppTransport::open(bad).err().expect("must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "path {bad}");
+        }
+        assert!(validate_hidraw_path(Path::new("/dev/hidraw0")).is_ok());
+        assert!(validate_hidraw_path(Path::new("/dev/hidraw12")).is_ok());
+    }
+
+    #[test]
+    fn hidpp20_error_frame_matches_software_id_in_byte_4() {
+        // feature index 0x0A, function 0x2, software id 0x5
+        let frame = [0x11, 0x01, 0xFF, 0x0A, 0x25, 0x02, 0, 0];
+        assert!(is_feature_error(&frame, 0x01, 0x0A, 0x2, 0x5));
+        assert!(!is_feature_error(&frame, 0x01, 0x0A, 0x2, 0x4));
+        assert!(!is_feature_error(&frame, 0x01, 0x0B, 0x2, 0x5));
+        assert!(!is_feature_error(&frame[..5], 0x01, 0x0A, 0x2, 0x5));
+    }
 }

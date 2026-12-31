@@ -16,3 +16,17 @@ rawaccel-core = { path = "crates/core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+
+[workspace.lints.clippy]
+field_reassign_with_default = "allow"
+redundant_guards = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+needless_return = "allow"
+derivable_impls = "allow"
+collapsible_if = "allow"
+collapsible_else_if = "allow"
+bool_assert_comparison = "allow"
+unnecessary_cast = "allow"
+needless_late_init = "allow"
+manual_clamp = "allow"
+get_first = "allow"

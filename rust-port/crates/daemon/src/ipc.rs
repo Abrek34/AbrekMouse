@@ -1,7 +1,7 @@
 //! Hardened Unix-domain IPC server.
 //!
-//! - socket path: `$RAWACCEL_SOCKET` -> `$XDG_RUNTIME_DIR/rawaccel.sock` ->
-//!   `/run/rawaccel.sock`
+//! - socket path: `$RAWACCEL_SOCKET` -> `$XDG_RUNTIME_DIR/rawaccel-rust.sock` ->
+//!   `/run/rawaccel-rust.sock`
 //! - single-instance `flock` lock next to the socket
 //! - refuses to replace a non-socket path or a live daemon's socket
 //! - `root:input` 0660 (0600 fallback) on the socket file
@@ -40,10 +40,10 @@ pub fn default_socket_path() -> PathBuf {
     }
     if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
         if !rt.is_empty() {
-            return PathBuf::from(rt).join("rawaccel.sock");
+            return PathBuf::from(rt).join("rawaccel-rust.sock");
         }
     }
-    PathBuf::from("/run/rawaccel.sock")
+    PathBuf::from("/run/rawaccel-rust.sock")
 }
 
 fn group_gid(name: &str) -> Option<libc::gid_t> {
@@ -86,7 +86,7 @@ fn lock_instance(path: &Path) -> Result<File> {
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
             bail!(
-                "another rawaccel-daemon instance is already running (lock: {})",
+                "another rawaccel-daemon-rust instance is already running (lock: {})",
                 lock_path.display()
             );
         }
@@ -94,7 +94,7 @@ fn lock_instance(path: &Path) -> Result<File> {
     }
     let _ = file.set_len(0);
     let mut f = &file;
-    let _ = write!(f, "{}\n", std::process::id());
+    let _ = writeln!(f, "{}", std::process::id());
     Ok(file)
 }
 
@@ -713,7 +713,7 @@ fn hidpp_command(cmd: &str) -> Option<String> {
             match h::query_basic_status(&p) {
                 Ok(st) => {
                     let battery = if st.connected {
-                        h::query_battery_any(&p).ok().flatten()
+                        h::query_battery(&p).ok().flatten()
                     } else {
                         None
                     };
@@ -879,7 +879,7 @@ fn hidpp_command(cmd: &str) -> Option<String> {
                 Ok(t) => t,
                 Err(e) => return Some(e),
             };
-            Some(match h::set_dpi_at_any(parts[1], dpi, target) {
+            Some(match h::set_dpi_at(parts[1], dpi, target) {
                 Ok(true) => "ok\n".into(),
                 Ok(false) => "error: not supported\n".into(),
                 Err(e) => format!("error: {e}\n"),
@@ -905,7 +905,7 @@ fn hidpp_command(cmd: &str) -> Option<String> {
                 Ok(t) => t,
                 Err(e) => return Some(e),
             };
-            Some(match h::set_report_rate_hz_any(parts[1], hz, target) {
+            Some(match h::set_report_rate_hz_at(parts[1], hz, target) {
                 Ok(true) => "ok\n".into(),
                 Ok(false) => "error: not supported\n".into(),
                 Err(e) => format!("error: {e}\n"),
@@ -925,7 +925,7 @@ fn hidpp_command(cmd: &str) -> Option<String> {
                 Ok(t) => t,
                 Err(e) => return Some(e),
             };
-            Some(match h::set_report_rate_ms_any(parts[1], ms, target) {
+            Some(match h::set_report_rate_ms_at(parts[1], ms, target) {
                 Ok(true) => "ok\n".into(),
                 Ok(false) => "error: not supported\n".into(),
                 Err(e) => format!("error: {e}\n"),
@@ -947,7 +947,7 @@ fn hidpp_command(cmd: &str) -> Option<String> {
                 Ok(t) => t,
                 Err(e) => return Some(e),
             };
-            Some(match h::set_lift_off_distance_any(parts[1], distance, target) {
+            Some(match h::set_lift_off_distance_at(parts[1], distance, target) {
                 Ok(true) => "ok\n".into(),
                 Ok(false) => "error: not supported\n".into(),
                 Err(e) => format!("error: {e}\n"),
@@ -957,7 +957,7 @@ fn hidpp_command(cmd: &str) -> Option<String> {
             if parts.len() != 2 {
                 return Some("error: usage battery <hidraw_path>\n".into());
             }
-            Some(match h::query_battery_any(parts[1]) {
+            Some(match h::query_battery(parts[1]) {
                 Ok(Some((level, status))) => format!("level={level} status={status}\n"),
                 Ok(None) => "none\n".into(),
                 Err(e) => format!("error: {e}\n"),

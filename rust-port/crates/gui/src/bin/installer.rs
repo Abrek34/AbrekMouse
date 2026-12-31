@@ -8,6 +8,11 @@ fn main() {
     app.run();
 }
 
+/// Quote a value for safe single-quoted POSIX shell embedding.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn run_cmd(cmd: &str) -> (bool, String) {
     let out = Command::new("bash").arg("-lc").arg(cmd).output();
     match out {
@@ -90,9 +95,9 @@ fn build_ui(app: &Application) {
         let buf = buf.clone(); let status = status.clone();
         btn_deps.connect_clicked(move |_| {
             status.set_text("Bağımlılıklar kuruluyor...");
-                        let cmd = match detect_pm() {
-                "pacman" => "pkexec bash -lc 'pacman -S --needed --noconfirm base-devel gtk4 pkgconf libevdev; if command -v cargo >/dev/null 2>&1 || [ -x /usr/bin/cargo ] || [ -x /home/a/.cargo/bin/cargo ]; then echo rust-cargo-zaten-var; else pacman -S --needed --noconfirm rust; fi'",
-                "apt" => "pkexec bash -lc 'apt update && apt install -y build-essential curl pkg-config libgtk-4-dev libevdev-dev libudev-dev'",
+            let cmd = match detect_pm() {
+                "pacman" => "pkexec bash -lc 'pacman -S --needed --noconfirm base-devel gtk4 pkgconf libevdev; if ! command -v cargo >/dev/null 2>&1 && [ ! -x /usr/bin/cargo ]; then pacman -S --needed --noconfirm rust; fi'",
+                "apt" => "pkexec bash -lc 'apt update && apt install -y build-essential curl pkg-config cargo rustc libgtk-4-dev libevdev-dev libudev-dev'",
                 "dnf" => "pkexec bash -lc 'dnf install -y gcc gcc-c++ make rust cargo gtk4-devel libevdev-devel pkgconf-pkg-config systemd-devel'",
                 _ => "echo 'Desteklenmeyen paket yöneticisi. Elle kurun: rust, gtk4, libevdev, pkgconf, base-devel'",
             };
@@ -106,8 +111,8 @@ fn build_ui(app: &Application) {
         let buf = buf.clone(); let status = status.clone();
         btn_build.connect_clicked(move |_| {
             status.set_text("Derleniyor...");
-            let pd = project_dir();
-            let cmd = format!("cd '{}' && source \"$HOME/.cargo/env\" 2>/dev/null || true && cargo build --release -p rawaccel-cli -p rawaccel-daemon && cargo build --release --manifest-path crates/gui/Cargo.toml", pd);
+            let pdq = sh_quote(&project_dir());
+            let cmd = format!("cd {pdq} && source \"$HOME/.cargo/env\" 2>/dev/null || true; cd {pdq} && cargo build --release -p rawaccel-cli -p rawaccel-daemon && cargo build --release --manifest-path crates/gui/Cargo.toml");
             log(buf.clone(), format!("$ {cmd}"));
             let (ok, out) = run_cmd(&cmd);
             log(buf.clone(), out);
@@ -118,23 +123,40 @@ fn build_ui(app: &Application) {
         let buf = buf.clone(); let status = status.clone();
         btn_install.connect_clicked(move |_| {
             status.set_text("Kuruluyor...");
-            let pd = project_dir();
-            let cmd = format!(r#"pkexec bash -lc 'set -e
-PD="{pd}"
-install -Dm755 "$PD/target/release/rawaccel-daemon" /usr/bin/rawaccel-daemon
-install -Dm755 "$PD/target/release/rawaccel-cli" /usr/bin/rawaccel-cli
-install -Dm755 "$PD/crates/gui/target/release/rawaccel-gui" /usr/bin/rawaccel-gui
-install -Dm755 "$PD/crates/gui/target/release/installer" /usr/bin/rawaccel-installer || true
+            // The project directory is passed as a positional argument and
+            // never interpolated into the root shell script text.
+            let script = r#"set -e
+PD="$1"
+install -Dm755 "$PD/target/release/rawaccel-daemon" /usr/bin/rawaccel-daemon-rust
+install -Dm755 "$PD/target/release/rawaccel-cli" /usr/bin/rawaccel-cli-rust
+install -Dm755 "$PD/crates/gui/target/release/rawaccel-gui" /usr/bin/rawaccel-gui-rust
+if [ -x "$PD/crates/gui/target/release/installer" ]; then
+    install -Dm755 "$PD/crates/gui/target/release/installer" /usr/bin/rawaccel-installer-rust
+fi
 mkdir -p /etc/rawaccel
-[ -f /etc/rawaccel/settings.json ] || install -Dm644 "$PD/config/default.json" /etc/rawaccel/settings.json
+if [ ! -f /etc/rawaccel/settings.json ]; then
+    install -Dm644 "$PD/config/default.json" /etc/rawaccel/settings.json
+fi
+chmod 0644 /etc/rawaccel/settings.json
+chown root:root /etc/rawaccel/settings.json 2>/dev/null || true
 install -Dm644 "$PD/scripts/rawaccel-rust.service" /usr/lib/systemd/system/rawaccel-rust.service
-install -Dm644 "$PD/scripts/99-rawaccel.rules" /usr/lib/udev/rules.d/99-rawaccel.rules
-install -Dm644 "$PD/scripts/rawaccel.desktop" /usr/share/applications/rawaccel-rust.desktop
+install -Dm644 "$PD/scripts/99-rawaccel-rust.rules" /usr/lib/udev/rules.d/99-rawaccel-rust.rules
+install -Dm644 "$PD/scripts/50-rawaccel-rust.quirks" /usr/share/libinput/50-rawaccel-rust.quirks
+install -Dm644 "$PD/scripts/rawaccel-rust.desktop" /usr/share/applications/rawaccel-rust.desktop
+mkdir -p /etc/modules-load.d
+echo uinput > /etc/modules-load.d/rawaccel-rust.conf
 udevadm control --reload-rules || true
+udevadm trigger --subsystem-match=input || true
 udevadm trigger --subsystem-match=hidraw || true
 systemctl daemon-reload || true
 systemctl try-restart rawaccel-rust.service || true
-echo KURULUM_TAMAM'"#);
+echo KURULUM_TAMAM
+"#;
+            let cmd = format!(
+                "pkexec bash -c {} rawaccel-installer {}",
+                sh_quote(script),
+                sh_quote(&project_dir())
+            );
             log(buf.clone(), "$ pkexec install ...".to_string());
             let (ok, out) = run_cmd(&cmd);
             log(buf.clone(), out);
@@ -156,7 +178,9 @@ echo KURULUM_TAMAM'"#);
         let buf = buf.clone(); let status = status.clone();
         btn_remove.connect_clicked(move |_| {
             status.set_text("Kaldırılıyor...");
-            let cmd = r#"pkexec bash -lc 'systemctl disable --now rawaccel-rust.service || true; rm -f /usr/bin/rawaccel-daemon /usr/bin/rawaccel-cli /usr/bin/rawaccel-gui /usr/bin/rawaccel-installer /usr/lib/systemd/system/rawaccel-rust.service /usr/lib/udev/rules.d/99-rawaccel.rules /usr/share/applications/rawaccel-rust.desktop; systemctl daemon-reload || true; echo KALDIRILDI'"#;
+            // Only the Rust port's "-rust" artifacts are removed; the C++
+            // reference port shares /usr/bin/rawaccel-* and must stay intact.
+            let cmd = r#"pkexec bash -lc 'systemctl disable --now rawaccel-rust.service || true; rm -f /usr/bin/rawaccel-daemon-rust /usr/bin/rawaccel-cli-rust /usr/bin/rawaccel-gui-rust /usr/bin/rawaccel-installer-rust /usr/lib/systemd/system/rawaccel-rust.service /usr/lib/udev/rules.d/99-rawaccel-rust.rules /usr/share/libinput/50-rawaccel-rust.quirks /usr/share/applications/rawaccel-rust.desktop /etc/modules-load.d/rawaccel-rust.conf; systemctl daemon-reload || true; echo KALDIRILDI'"#;
             log(buf.clone(), "$ pkexec remove ...".to_string());
             let (ok, out) = run_cmd(cmd);
             log(buf.clone(), out);

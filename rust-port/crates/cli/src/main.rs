@@ -24,9 +24,9 @@ fn main() {
 
 fn print_help() {
     println!(
-        r#"rawaccel-cli v{VERSION} — Raw Accel Linux
+        r#"rawaccel-cli-rust v{VERSION} — Raw Accel Linux
 
-Usage: rawaccel-cli [OPTIONS] <COMMAND> [ARGS...]
+Usage: rawaccel-cli-rust [OPTIONS] <COMMAND> [ARGS...]
 
 Commands:
   list                          List all profiles
@@ -119,7 +119,7 @@ fn parse_args() -> Result<Options, String> {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("rawaccel-cli {VERSION}");
+                println!("rawaccel-cli-rust {VERSION}");
                 std::process::exit(0);
             }
             "--json" => o.json = true,
@@ -211,14 +211,14 @@ fn run() -> i32 {
     let nargs = opts.args.len() - 1;
     if nargs < min_a {
         eprintln!("Command '{cmd}' is missing {} argument(s).", min_a - nargs);
-        eprintln!("Usage: rawaccel-cli {cmd}{}", usage_for(&cmd));
+        eprintln!("Usage: rawaccel-cli-rust {cmd}{}", usage_for(&cmd));
         return 1;
     }
     if nargs > max_a {
         eprintln!(
             "Command '{cmd}' takes at most {max_a} argument(s), but got {nargs}."
         );
-        eprintln!("Usage: rawaccel-cli {cmd}{}", usage_for(&cmd));
+        eprintln!("Usage: rawaccel-cli-rust {cmd}{}", usage_for(&cmd));
         return 1;
     }
 
@@ -390,7 +390,7 @@ fn load_cli_config(path: &Path) -> Result<AppConfig, ()> {
         Err(e) => {
             eprintln!("Config is unreadable or invalid: {}", path.display());
             eprintln!("  ({e})");
-            eprintln!("  Refusing to overwrite it — run `rawaccel-cli validate` for details.");
+            eprintln!("  Refusing to overwrite it — run `rawaccel-cli-rust validate` for details.");
             Err(())
         }
     }
@@ -408,7 +408,7 @@ fn safe_save(cfg: &AppConfig, path: &Path) -> bool {
 
 fn apply_to_daemon(cfg: &AppConfig, no_daemon: bool) -> i32 {
     if no_daemon {
-        println!("Config updated locally (not applied to daemon — use 'rawaccel-cli reload' or remove --no-daemon)");
+        println!("Config updated locally (not applied to daemon — use 'rawaccel-cli-rust reload' or remove --no-daemon)");
         return 0;
     }
     let json = match app_config_to_json(cfg) {
@@ -428,7 +428,7 @@ fn apply_to_daemon(cfg: &AppConfig, no_daemon: bool) -> i32 {
                     "Warning: config saved locally but the daemon did not apply it ({}).",
                     resp.trim()
                 );
-                eprintln!("  Check the daemon: rawaccel-cli status");
+                eprintln!("  Check the daemon: rawaccel-cli-rust status");
                 eprintln!("  If it is not running, start it: sudo systemctl start rawaccel-rust");
                 eprintln!("  If it is running but refused the config: journalctl -u rawaccel-rust -n 20");
                 1
@@ -444,7 +444,7 @@ fn apply_to_daemon(cfg: &AppConfig, no_daemon: bool) -> i32 {
                 }
             }
             eprintln!("Warning: config saved locally but the daemon did not apply it ({e}).");
-            eprintln!("  Check the daemon: rawaccel-cli status");
+            eprintln!("  Check the daemon: rawaccel-cli-rust status");
             eprintln!("  If it is not running, start it: sudo systemctl start rawaccel-rust");
             eprintln!("  If it is running but refused the config: journalctl -u rawaccel-rust -n 20");
             1
@@ -1239,7 +1239,7 @@ fn cmd_diff(cfg: &AppConfig, a_ref: &str, b_ref: &str) -> i32 {
         };
         if frags.len() != 1 {
             eprintln!(
-                "diff: '{r}' contains {} profiles; extract one first (rawaccel-cli export <name>).",
+                "diff: '{r}' contains {} profiles; extract one first (rawaccel-cli-rust export <name>).",
                 frags.len()
             );
             return Err(());
@@ -1432,16 +1432,15 @@ fn pid_is_daemon(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
+    // Match only the Rust port's binary name.  The C++ reference port's
+    // /usr/bin/rawaccel-daemon (and its comm, which is truncated to the same
+    // 15 bytes) must never be signalled or restarted by this CLI.
     let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
     if let Ok(p) = exe {
-        if p.file_name().and_then(|s| s.to_str()) != Some("rawaccel-daemon") {
+        if p.file_name().and_then(|s| s.to_str()) != Some("rawaccel-daemon-rust") {
             return false;
         }
     } else if !Path::new(&format!("/proc/{pid}")).exists() {
-        return false;
-    }
-    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-    if !comm.trim().is_empty() && comm.trim() != "rawaccel-daemon" {
         return false;
     }
     true
@@ -1461,11 +1460,11 @@ fn find_daemon_pid() -> Option<i32> {
     let mut paths = Vec::new();
     if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
         if !rt.is_empty() {
-            paths.push(PathBuf::from(rt).join("rawaccel.pid"));
+            paths.push(PathBuf::from(rt).join("rawaccel-rust.pid"));
         }
     }
-    paths.push(PathBuf::from("/run/rawaccel.pid"));
-    paths.push(PathBuf::from("/tmp/rawaccel.pid"));
+    paths.push(PathBuf::from("/run/rawaccel-rust.pid"));
+    paths.push(PathBuf::from("/tmp/rawaccel-rust.pid"));
     for p in &paths {
         if let Some(pid) = read_pid_file(p) {
             return Some(pid);
@@ -1800,7 +1799,7 @@ fn cmd_status(path: &Path, json: bool) -> i32 {
                     }
                 }
             }
-            println!("\nTip: rawaccel-cli latency  → show/reset latency stats");
+            println!("\nTip: rawaccel-cli-rust latency  → show/reset latency stats");
         }
         let _ = cfg;
     }
@@ -1960,8 +1959,8 @@ fn local_hidraw_scan() -> Vec<Value> {
             if let Some(rest) = line.strip_prefix("HID_ID=") {
                 let parts: Vec<&str> = rest.split(':').collect();
                 if parts.len() == 3 {
-                    vid = u16::from_str_radix(parts[1], 16).unwrap_or(0) as u16;
-                    pid = u16::from_str_radix(parts[2], 16).unwrap_or(0) as u16;
+                    vid = u16::from_str_radix(parts[1], 16).unwrap_or(0);
+                    pid = u16::from_str_radix(parts[2], 16).unwrap_or(0);
                 }
             }
         }
@@ -2463,7 +2462,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("rawaccel-cli-test-{}-{stamp}-{name}", std::process::id()))
+        std::env::temp_dir().join(format!("rawaccel-cli-rust-test-{}-{stamp}-{name}", std::process::id()))
     }
 
     #[test]

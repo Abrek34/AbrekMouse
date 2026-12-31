@@ -12,7 +12,7 @@ Type=simple
 # failure-tolerant fallback ('-' prefix) because ProtectKernelModules=true
 # blocks modprobe once the sandbox is active.
 ExecStartPre=-/bin/sh -c 'test -e /dev/uinput || /sbin/modprobe uinput 2>/dev/null'
-ExecStart=/usr/bin/rawaccel-daemon /etc/rawaccel/settings.json
+ExecStart=/usr/bin/rawaccel-daemon-rust /etc/rawaccel/settings.json
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
@@ -65,7 +65,7 @@ Nice=-10
 
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=rawaccel
+SyslogIdentifier=rawaccel-rust
 
 [Install]
 WantedBy=multi-user.target

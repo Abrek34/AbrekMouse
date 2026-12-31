@@ -587,7 +587,7 @@ impl Jump {
         let da = if y > 0.0 {
             self.step_y * (s - self.smooth_log0) / self.smooth_rate
         } else {
-            self.step_y * ((x - self.step_x) + (s - self.smooth_log0)) / self.smooth_rate
+            self.step_y * ((x - self.step_x) + (s - self.smooth_log0) / self.smooth_rate)
         };
         let gain = 1.0 + da / x;
         if gain.is_finite() { gain } else { 1.0 }
@@ -670,7 +670,11 @@ impl Synchronous {
             }
             a = x;
             let mut y = sum;
-            if self.velocity { y /= x; }
+            // Match reference `if (!velocity) y /= x;`: with `velocity = true`
+            // the table stores the integrated output speed and `gain_apply`
+            // performs the single division by x. Dividing here too produced a
+            // squared 1/x factor in every gain-mode Synchronous lookup.
+            if !self.velocity { y /= x; }
             if lut_vals.len() < LUT_RAW_DATA_CAPACITY { lut_vals.push(y as f32); }
         };
         for e in 0..(self.range_stop - self.range_start) {
@@ -726,7 +730,7 @@ impl Lookup {
         Self { size, velocity: args.gain }
     }
     pub fn apply(&self, x: f64, args: &AccelArgs) -> f64 {
-        if self.size <= 0 { return 1.0; }
+        if self.size == 0 { return 1.0; }
         if !x.is_finite() { return 1.0; }
         if x <= 0.0 { return 0.0; }
         let pts = &args.data;
@@ -760,7 +764,7 @@ impl Lookup {
         }
         let mut y = *pts.get(1).unwrap_or(&0.0) as f64;
         if self.velocity {
-            let x0 = *pts.get(0).unwrap_or(&0.0) as f64;
+            let x0 = *pts.first().unwrap_or(&0.0) as f64;
             if x0 <= 0.0 { return 1.0; }
             y /= x0;
         }

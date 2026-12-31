@@ -31,11 +31,11 @@ pub fn log_err(msg: impl AsRef<str>) {
 
 fn print_usage() {
     println!(
-        "Usage: rawaccel-daemon [OPTIONS] [CONFIG]\n\
+        "Usage: rawaccel-daemon-rust [OPTIONS] [CONFIG]\n\
          \n\
          Options:\n\
            -c, --config <PATH>   Config file (default: {})\n\
-               --socket <PATH>   IPC socket path (default: $RAWACCEL_SOCKET, $XDG_RUNTIME_DIR/rawaccel.sock, /run/rawaccel.sock)\n\
+               --socket <PATH>   IPC socket path (default: $RAWACCEL_SOCKET, $XDG_RUNTIME_DIR/rawaccel-rust.sock, /run/rawaccel-rust.sock)\n\
            -v, --verbose         Accepted for compatibility\n\
            -h, --help            Show this help\n\
            -V, --version         Show version\n\
@@ -59,7 +59,7 @@ fn parse_args() -> Result<(PathBuf, Option<PathBuf>)> {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("rawaccel-daemon {}", env!("CARGO_PKG_VERSION"));
+                println!("rawaccel-daemon-rust {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "-v" | "--verbose" => {}
@@ -299,7 +299,7 @@ mod linux_loop {
             }
             if deny_path.contains_key(&cand.open_path)
                 || deny_path.contains_key(&cand.display_path)
-                || deny_id.contains_key(&cand.device_id)
+                || (!cand.device_id.is_empty() && deny_id.contains_key(&cand.device_id))
             {
                 continue;
             }
@@ -329,7 +329,9 @@ mod linux_loop {
                             ));
                             let until = Instant::now() + Duration::from_secs(5);
                             deny_path.insert(cand.open_path.clone(), until);
-                            deny_id.insert(cand.device_id.clone(), until);
+                            if !cand.device_id.is_empty() {
+                                deny_id.insert(cand.device_id.clone(), until);
+                            }
                             drop(state);
                         }
                     }
