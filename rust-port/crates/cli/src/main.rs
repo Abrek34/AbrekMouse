@@ -1625,6 +1625,17 @@ fn cmd_latency(json: bool) -> i32 {
 
 // ── Status / monitor ──────────────────────────────────────────────────────
 
+/// Copy the motion-loop stall diagnostics from the daemon status payload into
+/// the CLI's merged status object.  Only numeric values are forwarded so malformed
+/// or older daemon responses cannot pollute the CLI output.
+fn copy_loop_stall_fields(live: &Value, out: &mut serde_json::Map<String, Value>) {
+    for key in ["loop_stall_last_us", "loop_stall_max_us"] {
+        if let Some(v) = live.get(key).filter(|v| v.is_u64()) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+}
+
 fn cmd_status(path: &Path, json: bool) -> i32 {
     let (running, live, _err) = ipc::probe_status();
     let unreachable = !running && ipc::any_socket_exists();
@@ -1691,6 +1702,11 @@ fn cmd_status(path: &Path, json: bool) -> i32 {
             Vec::new()
         };
         out.insert("devices".into(), Value::Array(devices));
+        if running {
+            if let Some(live) = &live {
+                copy_loop_stall_fields(live, &mut out);
+            }
+        }
         let v = Value::Object(out);
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         if !config_ok {
@@ -1752,6 +1768,11 @@ fn cmd_status(path: &Path, json: bool) -> i32 {
     };
     if running {
         if let Some(live) = &live {
+            let stall_last = live.get("loop_stall_last_us").and_then(|v| v.as_u64());
+            let stall_max = live.get("loop_stall_max_us").and_then(|v| v.as_u64());
+            if let (Some(last), Some(max)) = (stall_last, stall_max) {
+                println!("\nLoop stall: last {last} µs, max {max} µs since latency reset");
+            }
             let devs = live
                 .get("devices")
                 .and_then(|d| d.as_array())
@@ -1787,6 +1808,23 @@ fn cmd_status(path: &Path, json: bool) -> i32 {
                         if !prof.is_empty() {
                             println!("    profile    : {prof}");
                         }
+                    }
+                    let emit_transient = d
+                        .get("emit_transient_errors")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    let emit_dropped = d
+                        .get("emit_dropped_reports")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    let emit_pending = d
+                        .get("emit_pending_bytes")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    if emit_transient > 0 || emit_dropped > 0 || emit_pending > 0 {
+                        println!(
+                            "    emit       : transient={emit_transient}, dropped={emit_dropped}, pending={emit_pending} B"
+                        );
                     }
                     let samples = d.get("lat_samples").and_then(|x| x.as_u64()).unwrap_or(0);
                     if samples > 0 {
@@ -2565,6 +2603,28 @@ mod tests {
         let (frags, _) = split_profile_payload(payload, "").unwrap();
         let dp = parse_profile_fragment(&frags[0]).unwrap();
         assert!(cfg.profiles.iter().any(|p| p.name == dp.name));
+    }
+
+    #[test]
+    fn status_json_forwards_loop_stall_diagnostics() {
+        let live = serde_json::json!({
+            "loop_stall_last_us": 37,
+            "loop_stall_max_us": 912,
+            "devices": []
+        });
+        let mut out = serde_json::Map::new();
+        copy_loop_stall_fields(&live, &mut out);
+        assert_eq!(out.get("loop_stall_last_us").and_then(Value::as_u64), Some(37));
+        assert_eq!(out.get("loop_stall_max_us").and_then(Value::as_u64), Some(912));
+
+        // Missing, negative or non-numeric diagnostics are ignored.
+        let bad = serde_json::json!({
+            "loop_stall_last_us": "37",
+            "loop_stall_max_us": -1
+        });
+        let mut out = serde_json::Map::new();
+        copy_loop_stall_fields(&bad, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

@@ -396,39 +396,72 @@ impl DeviceConfig {
         }
     }
 
-    /// Mirrors the original `DeviceSetup` driver logic:
-    /// `keep_time = !(poll_time_lock && rate_given)`;
-    /// if `keep_time` and a rate is given, `clamp.min` is overwritten with
-    /// `1000 / polling_rate`; otherwise `poll_time_lock` fixes the interval.
-    pub fn time_policy(&self) -> DeviceTimePolicy {
-        let rate_given = self.polling_rate > 0;
-        let keep_time = !(self.poll_time_lock && rate_given);
-        if keep_time {
-            let min_time = if rate_given {
-                1000.0 / self.polling_rate as f64
-            } else {
-                self.minimum_time
-            };
-            DeviceTimePolicy {
-                keep_time: true,
-                min_time,
-                max_time: self.maximum_time.max(min_time),
-            }
+    /// Resolve the polling rate used by `poll_time_lock`.  An explicit
+    /// `polling_rate > 0` wins; `polling_rate == 0` means "automatic" and
+    /// falls back to the measured/detected rate supplied by the daemon.
+    fn locked_rate_hz(&self, measured_rate_hz: u32) -> i32 {
+        if self.polling_rate > 0 {
+            self.polling_rate
         } else {
-            let interval = 1000.0 / self.polling_rate as f64;
+            measured_rate_hz.min(POLL_RATE_MAX as u32) as i32
+        }
+    }
+
+    /// Device time policy with no measured-rate hint (`polling_rate == 0`
+    /// therefore behaves as "auto / unknown").
+    pub fn time_policy(&self) -> DeviceTimePolicy {
+        self.time_policy_with_rate(0)
+    }
+
+    /// RawAccel `DeviceSetup` time policy, corrected for high-polling-rate
+    /// hardware:
+    ///
+    /// * `poll_time_lock == true` and a usable rate is known (explicit
+    ///   `polling_rate > 0`, or automatic via `measured_rate_hz`): the report
+    ///   interval is fixed to `1000 / rate` ms (`keep_time == false`).
+    /// * Otherwise (`keep_time == true`): real kernel event timestamps are
+    ///   used and clamped only to the configured `[minimum_time,
+    ///   maximum_time]` window.  The configured polling rate is deliberately
+    ///   **not** copied into `minimum_time`: on a 2/4/8 kHz mouse a stale or
+    ///   default `polling_rate = 1000` used to clamp every 0.125–0.5 ms report
+    ///   up to 1 ms, under-estimating speed and mis-driving acceleration and
+    ///   smoothing.  `minimum_time` defaults to 0.0625 ms (16 kHz), so normal
+    ///   8 kHz reports pass through untouched while absurdly small/degenerate
+    ///   deltas remain bounded.
+    pub fn time_policy_with_rate(&self, measured_rate_hz: u32) -> DeviceTimePolicy {
+        let rate = self.locked_rate_hz(measured_rate_hz);
+        if self.poll_time_lock && rate > 0 {
+            let interval = 1000.0 / rate as f64;
             DeviceTimePolicy {
                 keep_time: false,
                 min_time: interval,
                 max_time: interval,
             }
+        } else {
+            DeviceTimePolicy {
+                keep_time: true,
+                min_time: self.minimum_time,
+                max_time: self.maximum_time.max(self.minimum_time),
+            }
         }
     }
 
-    /// Convert a raw timing delta into the modifier time argument (ms).
-    /// Non-finite input falls back to the policy minimum; when the policy is a
-    /// fixed polling interval the result is always that interval.
+    /// Convert a raw timing delta into the modifier time argument (ms) without
+    /// a measured-rate hint.
     pub fn effective_time_ms(&self, raw_dt_ms: f64) -> f64 {
-        let policy = self.time_policy();
+        self.effective_time_ms_with_rate(raw_dt_ms, 0)
+    }
+
+    /// Convert a raw timing delta into the modifier time argument (ms).
+    /// `measured_rate_hz` feeds automatic `poll_time_lock` when the profile
+    /// requests polling-rate detection (`polling_rate == 0`).  Non-finite
+    /// deltas fall back to the policy minimum; a locked policy always returns
+    /// its fixed interval.
+    pub fn effective_time_ms_with_rate(&self, raw_dt_ms: f64, measured_rate_hz: u32) -> f64 {
+        let policy = self.time_policy_with_rate(measured_rate_hz);
+        if !policy.keep_time {
+            return policy.min_time;
+        }
         let raw = if raw_dt_ms.is_finite() {
             raw_dt_ms
         } else {

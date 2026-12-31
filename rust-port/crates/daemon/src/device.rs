@@ -14,10 +14,10 @@ use evdev::{AttributeSet, Device, EventType, InputEvent, Key, RelativeAxisType};
 use rawaccel_core::accel::Modifier;
 use rawaccel_core::config::{AppConfig, DeviceConfig, DeviceProfile};
 use rawaccel_core::math::Vec2d;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
-use std::path::Path;
-use std::time::{Instant, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const EV_SYN: u16 = 0;
 const EV_REL: u16 = 2;
@@ -60,34 +60,45 @@ fn event_number(path: &str) -> Option<i32> {
     n.parse::<i32>().ok()
 }
 
-/// Resolve `/dev/input/eventN` to the matching `/dev/input/by-id/...`
-/// symlink (preferring `-event-mouse`), falling back to the original path.
-pub fn resolve_stable_id(event_node: &str) -> String {
-    let Ok(real_event) = std::fs::canonicalize(event_node) else {
-        return event_node.to_string();
-    };
+/// Canonical event-node path -> preferred `/dev/input/by-id/...` symlink.
+/// Built once per scan so resolving N devices costs one pass over by-id
+/// instead of N independent directory walks + canonicalizations.
+type ByIdIndex = HashMap<PathBuf, String>;
+
+fn build_by_id_index() -> ByIdIndex {
+    let mut index = ByIdIndex::new();
     let Ok(entries) = std::fs::read_dir("/dev/input/by-id") else {
-        return event_node.to_string();
+        return index;
     };
-    let mut best: Option<String> = None;
     for ent in entries.flatten() {
         let link = ent.path();
         let Ok(target) = std::fs::canonicalize(&link) else {
             continue;
         };
-        if target != real_event {
-            continue;
-        }
         let link_s = link.to_string_lossy().to_string();
-        match &best {
-            None => best = Some(link_s),
-            Some(b) if link_s.contains("-event-mouse") && !b.contains("-event-mouse") => {
-                best = Some(link_s);
+        let replace = match index.get(&target) {
+            None => true,
+            Some(current) => {
+                link_s.contains("-event-mouse") && !current.contains("-event-mouse")
             }
-            _ => {}
+        };
+        if replace {
+            index.insert(target, link_s);
         }
     }
-    best.unwrap_or_else(|| event_node.to_string())
+    index
+}
+
+/// Resolve `/dev/input/eventN` to the matching `/dev/input/by-id/...`
+/// symlink (preferring `-event-mouse`), falling back to the original path.
+fn resolve_stable_id_with_index(event_node: &str, by_id: &ByIdIndex) -> String {
+    match std::fs::canonicalize(event_node) {
+        Ok(real_event) => by_id
+            .get(&real_event)
+            .cloned()
+            .unwrap_or_else(|| event_node.to_string()),
+        Err(_) => event_node.to_string(),
+    }
 }
 
 fn read_usb_speed(path: &str) -> i32 {
@@ -198,7 +209,7 @@ pub fn detect_battery_level(open_path: &str) -> i32 {
 
 /// Stable device identity: `usb:VVVV:PPPP:serial`, then
 /// `usb:VVVV:PPPP:phys:<phys>`, then by-id path, then uniq/path fallback.
-pub fn compute_device_id(dev: &Device, open_path: &str) -> String {
+fn compute_device_id(dev: &Device, stable_id: &str) -> String {
     let id = dev.input_id();
     let vendor = id.vendor();
     let product = id.product();
@@ -216,15 +227,12 @@ pub fn compute_device_id(dev: &Device, open_path: &str) -> String {
         } else if let Some(p) = phys {
             format!("usb:{vendor:04x}:{product:04x}:phys:{p}")
         } else {
-            format!(
-                "usb:{vendor:04x}:{product:04x}:{}",
-                resolve_stable_id(open_path)
-            )
+            format!("usb:{vendor:04x}:{product:04x}:{stable_id}")
         }
     } else if let Some(s) = uniq {
         s
     } else {
-        resolve_stable_id(open_path)
+        stable_id.to_string()
     }
 }
 
@@ -260,10 +268,16 @@ fn is_physical_mouse(dev: &Device, name: &str) -> bool {
 }
 
 /// Enumerate physical mouse candidates under `/dev/input/event*`.
-pub fn scan_mouse_candidates() -> Vec<Candidate> {
+///
+/// Runs on the dedicated scanner thread, never on the motion loop.  Paths in
+/// `skip_open_paths` (already grabbed devices and negative-cache entries) are
+/// filtered before opening; `/dev/input/by-id` is indexed once for the whole
+/// scan instead of once per candidate.
+pub fn scan_mouse_candidates_skipping(skip_open_paths: &HashSet<String>) -> Vec<Candidate> {
     let Ok(entries) = std::fs::read_dir("/dev/input") else {
         return Vec::new();
     };
+    let by_id = build_by_id_index();
     let mut out = Vec::new();
     for ent in entries.flatten() {
         let path = ent.path();
@@ -274,6 +288,9 @@ pub fn scan_mouse_candidates() -> Vec<Candidate> {
             continue;
         }
         let open_path = path.to_string_lossy().to_string();
+        if skip_open_paths.contains(&open_path) {
+            continue;
+        }
         let Ok(dev) = Device::open(&path) else {
             continue;
         };
@@ -281,8 +298,8 @@ pub fn scan_mouse_candidates() -> Vec<Candidate> {
         if !is_physical_mouse(&dev, &name) {
             continue;
         }
-        let device_id = compute_device_id(&dev, &open_path);
-        let display_path = resolve_stable_id(&open_path);
+        let display_path = resolve_stable_id_with_index(&open_path, &by_id);
+        let device_id = compute_device_id(&dev, &display_path);
         out.push(Candidate {
             open_path,
             display_path,
@@ -506,6 +523,97 @@ fn is_transient_emit_error(e: &std::io::Error) -> bool {
     )
 }
 
+/// Bounded queue of encoded uinput reports awaiting delivery after a
+/// transient write error.  Whole reports are enqueued together with their
+/// trailing `SYN_REPORT`, so a write never splits a packet sequence.
+const MAX_PENDING_EMIT_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct EmitQueue {
+    bytes: Vec<u8>,
+    offset: usize,
+    dropped_reports: u64,
+}
+
+impl EmitQueue {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(4096),
+            offset: 0,
+            dropped_reports: 0,
+        }
+    }
+
+    fn pending_len(&self) -> usize {
+        self.bytes.len().saturating_sub(self.offset)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.offset < self.bytes.len()
+    }
+
+    fn remaining(&self) -> &[u8] {
+        &self.bytes[self.offset..]
+    }
+
+    /// Enqueue one complete report.  Returns `false` (and bumps the drop
+    /// counter) only when the bounded backlog is already full; previously
+    /// queued reports are preserved intact.
+    fn enqueue(&mut self, report: &[u8]) -> bool {
+        if report.is_empty() {
+            return true;
+        }
+        let pending = self.pending_len();
+        if pending > 0 && pending.saturating_add(report.len()) > MAX_PENDING_EMIT_BYTES {
+            self.dropped_reports = self.dropped_reports.saturating_add(1);
+            return false;
+        }
+        if pending == 0 {
+            self.bytes.clear();
+            self.offset = 0;
+        } else if self.offset >= 8192 && self.offset * 2 >= self.bytes.len() {
+            // Reclaim consumed prefix if a backlog persists across many
+            // reports without ever draining completely.
+            self.bytes.drain(..self.offset);
+            self.offset = 0;
+        }
+        self.bytes.extend_from_slice(report);
+        true
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.offset = self.offset.saturating_add(n).min(self.bytes.len());
+        if self.offset >= self.bytes.len() {
+            self.bytes.clear();
+            self.offset = 0;
+        }
+    }
+}
+
+/// Serialize one complete report (events followed by `SYN_REPORT`) into a
+/// contiguous byte buffer so the hot path issues a single `write()` syscall.
+/// `InputEvent` is `#[repr(transparent)]` over the kernel `input_event`, which
+/// is exactly what evdev's own `VirtualDevice::emit` writes.
+fn encode_report(out: &[InputEvent], buf: &mut Vec<u8>) {
+    let ev_size = std::mem::size_of::<InputEvent>();
+    buf.clear();
+    buf.reserve((out.len() + 1).saturating_mul(ev_size));
+    for ev in out {
+        // SAFETY: InputEvent is repr(transparent) over input_event and has no
+        // padding/invalid bit patterns; the slice covers the full event value.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(ev as *const InputEvent as *const u8, ev_size)
+        };
+        buf.extend_from_slice(bytes);
+    }
+    let syn = InputEvent::new(EventType::SYNCHRONIZATION, 0, 0);
+    // SAFETY: same representation guarantee as above.
+    let syn_bytes = unsafe {
+        std::slice::from_raw_parts(&syn as *const InputEvent as *const u8, ev_size)
+    };
+    buf.extend_from_slice(syn_bytes);
+}
+
 /// State for one grabbed physical mouse and its virtual output.
 pub struct DeviceState {
     pub name: String,
@@ -521,7 +629,11 @@ pub struct DeviceState {
     rem_x: f64,
     rem_y: f64,
     events: EventState,
+    emit_queue: EmitQueue,
+    report_buf: Vec<u8>,
+    emit_transient_errors: u64,
     last_emit_err_log: Option<Instant>,
+    last_emit_retry: Instant,
     last_frame_us: Option<u64>,
     last_flush_inst: Instant,
     pub telemetry: TelemetrySnapshot,
@@ -539,6 +651,12 @@ pub struct DeviceState {
 pub enum ProcessResult {
     Ok,
     Disconnected,
+}
+
+enum EmitOutcome {
+    Sent,
+    Deferred,
+    Fatal,
 }
 
 impl DeviceState {
@@ -608,7 +726,11 @@ impl DeviceState {
             rem_x: 0.0,
             rem_y: 0.0,
             events: EventState::new(supported_keys, supported_rel_axes, pressed_keys),
+            emit_queue: EmitQueue::new(),
+            report_buf: Vec::with_capacity((MAX_PENDING_EVENTS + 4) * std::mem::size_of::<InputEvent>()),
+            emit_transient_errors: 0,
             last_emit_err_log: None,
+            last_emit_retry: Instant::now(),
             last_frame_us: Some(now_us),
             last_flush_inst: Instant::now(),
             telemetry: TelemetrySnapshot::default(),
@@ -641,8 +763,11 @@ impl DeviceState {
             detected_polling_rate: self.detected_polling_rate,
             real_polling_rate: self.real_polling_rate,
             detected_battery: self.detected_battery,
-            latency: self.latency.snapshot(),
+            latency: self.latency.summary(),
             telemetry: self.telemetry.clone(),
+            emit_transient_errors: self.emit_transient_errors,
+            emit_dropped_reports: self.emit_queue.dropped_reports,
+            emit_pending_bytes: self.emit_queue.pending_len().min(u32::MAX as usize) as u32,
         }
     }
 
@@ -725,6 +850,80 @@ impl DeviceState {
         }
     }
 
+    pub fn has_pending_emit(&self) -> bool {
+        self.emit_queue.has_pending()
+    }
+
+    /// Retry a previously deferred uinput backlog.  Called from the motion
+    /// loop even without a new device event so a transient error recovers on
+    /// its own; throttled to avoid spinning on a persistently full uinput
+    /// queue.
+    pub fn retry_pending_emit(&mut self, now: Instant) -> ProcessResult {
+        if !self.emit_queue.has_pending() {
+            return ProcessResult::Ok;
+        }
+        if now.duration_since(self.last_emit_retry) < Duration::from_millis(2) {
+            return ProcessResult::Ok;
+        }
+        match self.try_flush_emit() {
+            EmitOutcome::Fatal => ProcessResult::Disconnected,
+            EmitOutcome::Sent | EmitOutcome::Deferred => ProcessResult::Ok,
+        }
+    }
+
+    fn try_flush_emit(&mut self) -> EmitOutcome {
+        self.last_emit_retry = Instant::now();
+        if !self.emit_queue.has_pending() {
+            return EmitOutcome::Sent;
+        }
+        let fd = self.vdev.as_raw_fd();
+        loop {
+            let (ptr, len) = {
+                let rem = self.emit_queue.remaining();
+                (rem.as_ptr(), rem.len())
+            };
+            let n = unsafe { libc::write(fd, ptr as *const libc::c_void, len) };
+            if n > 0 {
+                self.emit_queue.consume(n as usize);
+                if !self.emit_queue.has_pending() {
+                    return EmitOutcome::Sent;
+                }
+                // Partial write: finish the report immediately rather than
+                // leaving a half-delivered packet for the next wakeup.
+                continue;
+            }
+            let e = if n < 0 {
+                std::io::Error::last_os_error()
+            } else {
+                std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "uinput write returned 0 bytes",
+                )
+            };
+            if n < 0 && e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if is_transient_emit_error(&e) {
+                self.emit_transient_errors = self.emit_transient_errors.saturating_add(1);
+                let should_log = self
+                    .last_emit_err_log
+                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                    .unwrap_or(true);
+                if should_log {
+                    eprintln!(
+                        "[rawaccel] virtual write transient error for {} ({} bytes buffered, will retry): {e}",
+                        self.name,
+                        self.emit_queue.pending_len()
+                    );
+                    self.last_emit_err_log = Some(Instant::now());
+                }
+                return EmitOutcome::Deferred;
+            }
+            eprintln!("[rawaccel] virtual write failed for {}: {e}", self.name);
+            return EmitOutcome::Fatal;
+        }
+    }
+
     fn flush_report(
         &mut self,
         frame_ts_us: Option<u64>,
@@ -773,7 +972,15 @@ impl DeviceState {
             }
         }
 
-        let dt_ms = self.profile.dev_cfg.effective_time_ms(dt_raw);
+        let measured_rate_hz = if self.real_polling_rate > 0 {
+            self.real_polling_rate
+        } else {
+            self.detected_polling_rate.max(0) as u32
+        };
+        let dt_ms = self
+            .profile
+            .dev_cfg
+            .effective_time_ms_with_rate(dt_raw, measured_rate_hz);
         if has_motion {
             let raw = Vec2d::new(self.events.dx, self.events.dy);
             let dpi_factor = self.profile.dev_cfg.dpi_factor();
@@ -840,33 +1047,19 @@ impl DeviceState {
         self.events.dy = 0.0;
 
         if !out.is_empty() {
-            if let Err(e) = self.vdev.emit(out) {
-                if is_transient_emit_error(&e) {
-                    // Transient uinput back-pressure: drop this report and keep
-                    // the device attached instead of tearing down the grab.
-                    let should_log = self
-                        .last_emit_err_log
-                        .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
-                        .unwrap_or(true);
-                    if should_log {
-                        eprintln!(
-                            "[rawaccel] virtual write transient error for {} (report dropped): {e}",
-                            self.name
-                        );
-                        self.last_emit_err_log = Some(Instant::now());
+            encode_report(out, &mut self.report_buf);
+            let enqueued = self.emit_queue.enqueue(&self.report_buf);
+            match self.try_flush_emit() {
+                EmitOutcome::Sent => {
+                    if enqueued && !passthrough {
+                        let elapsed_us = anchor.elapsed().as_secs_f64() * 1e6;
+                        self.latency.record(elapsed_us);
                     }
-                    *anchor = Instant::now();
-                    return true;
                 }
-                eprintln!(
-                    "[rawaccel] virtual write failed for {}: {e}",
-                    self.name
-                );
-                return false;
-            }
-            if !passthrough {
-                let elapsed_us = anchor.elapsed().as_secs_f64() * 1e6;
-                self.latency.record(elapsed_us);
+                EmitOutcome::Deferred => {
+                    // Report stays queued in order; the motion loop retries.
+                }
+                EmitOutcome::Fatal => return false,
             }
             *anchor = Instant::now();
         }
@@ -880,6 +1073,11 @@ impl DeviceState {
         in_scratch: &mut Vec<InputEvent>,
         out_scratch: &mut Vec<InputEvent>,
     ) -> ProcessResult {
+        if self.emit_queue.has_pending() {
+            if matches!(self.try_flush_emit(), EmitOutcome::Fatal) {
+                return ProcessResult::Disconnected;
+            }
+        }
         let mut anchor = Instant::now();
         let mut drained = 0usize;
         loop {
@@ -1073,5 +1271,60 @@ mod tests {
         ] {
             assert!(!is_transient_emit_error(&std::io::Error::new(kind, "x")));
         }
+    }
+
+    #[test]
+    fn emit_queue_preserves_order_offsets_and_backlog_bound() {
+        let mut q = EmitQueue::new();
+        assert!(!q.has_pending());
+        assert!(q.enqueue(&[1, 2, 3]));
+        assert!(q.enqueue(&[4, 5]));
+        assert_eq!(q.remaining(), &[1, 2, 3, 4, 5]);
+
+        // Partial write consumes only the delivered prefix; the next report
+        // is appended intact behind the unsent suffix.
+        q.consume(2);
+        assert_eq!(q.remaining(), &[3, 4, 5]);
+        assert!(q.enqueue(&[6, 7]));
+        assert_eq!(q.remaining(), &[3, 4, 5, 6, 7]);
+        let all = q.pending_len();
+        q.consume(all);
+        assert!(!q.has_pending());
+        assert_eq!(q.pending_len(), 0);
+
+        // Bounded backlog: once full, new whole reports are refused with a
+        // counter bump while already queued bytes remain untouched.
+        let chunk = vec![9u8; 1024];
+        let mut full = EmitQueue::new();
+        let mut accepted = 0usize;
+        while full.enqueue(&chunk) {
+            accepted += 1;
+            assert!(accepted <= MAX_PENDING_EMIT_BYTES / chunk.len());
+        }
+        assert_eq!(accepted, MAX_PENDING_EMIT_BYTES / chunk.len());
+        assert_eq!(full.pending_len(), MAX_PENDING_EMIT_BYTES);
+        assert_eq!(full.dropped_reports, 1);
+        assert_eq!(&full.remaining()[..1024], &chunk[..]);
+        // Draining frees the queue and allows fresh reports again.
+        let n = full.pending_len();
+        full.consume(n);
+        assert!(full.enqueue(&chunk));
+        assert_eq!(full.pending_len(), 1024);
+    }
+
+    #[test]
+    fn encode_report_appends_syn_and_matches_input_event_size() {
+        let out = [
+            InputEvent::new(EventType::RELATIVE, REL_X, 3),
+            InputEvent::new(EventType::RELATIVE, REL_Y, -2),
+        ];
+        let mut buf = Vec::new();
+        encode_report(&out, &mut buf);
+        let ev_size = std::mem::size_of::<InputEvent>();
+        assert_eq!(buf.len(), 3 * ev_size);
+        // Final event is SYN_REPORT: type 0, code 0, value 0.
+        let syn = &buf[2 * ev_size..];
+        assert_eq!(&syn[ev_size - 8..ev_size - 4], &[0u8, 0, 0, 0]);
+        assert_eq!(&syn[ev_size - 4..], &[0u8, 0, 0, 0]);
     }
 }

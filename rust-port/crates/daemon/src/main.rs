@@ -3,7 +3,7 @@ use rawaccel_core::config::{
     find_config_path, load_config, validate_config_file, AppConfig,
 };
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 mod ipc;
@@ -16,7 +16,7 @@ mod device;
 mod hidpp_transport;
 
 use ipc::IpcServer;
-use state::Shared;
+use state::DaemonState;
 
 /// C++ `kActiveAppDebounceNs`: coalesce focus flapping before re-applying profiles.
 const APP_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -133,9 +133,9 @@ fn main() -> Result<()> {
         }
     };
 
-    let shared = Arc::new(Mutex::new(Shared::new(config_path.clone(), cfg, mtime)));
+    let state = DaemonState::new(config_path.clone(), cfg, mtime)?;
     {
-        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = state.lock();
         s.running = true;
     }
     log_msg("rawaccel-daemon (Rust port) starting");
@@ -143,11 +143,11 @@ fn main() -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        let ipc = IpcServer::start(shared.clone(), socket_opt)?;
+        let ipc = IpcServer::start(state.clone(), socket_opt)?;
         log_msg(format!("ipc socket: {}", ipc.path().display()));
-        let result = run_linux(shared.clone(), &config_path);
+        let result = run_linux(state.clone());
         {
-            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = state.lock();
             s.running = false;
             s.devices.clear();
         }
@@ -165,21 +165,36 @@ fn main() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 mod linux_loop {
-    use super::{log_err, log_msg, state::Shared};
-    use crate::device::{open_sets, scan_mouse_candidates, DeviceState, ProcessResult};
+    use super::{
+        log_err, log_msg,
+        state::{DaemonState, Waker},
+    };
+    use crate::device::{
+        open_sets, scan_mouse_candidates_skipping, Candidate, DeviceState, ProcessResult,
+    };
     use crate::state::{find_profile, neutral_profile};
     use crate::APP_DEBOUNCE;
-    use anyhow::{bail, Result};
-    use rawaccel_core::config::{load_config, AppConfig, DeviceProfile};
-    use std::collections::HashMap;
-    use std::path::Path;
+    use anyhow::{bail, Context, Result};
+    use rawaccel_core::config::{AppConfig, DeviceProfile};
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
     pub static RELOAD: AtomicBool = AtomicBool::new(false);
     pub static DUMP_LATENCY: AtomicBool = AtomicBool::new(false);
+
+    const NOTIFY_TOKEN: u64 = u64::MAX;
+    const INOTIFY_TOKEN: u64 = u64::MAX - 1;
+    const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
+    const HOTPLUG_DEBOUNCE: Duration = Duration::from_millis(80);
+    const EMPTY_RESCAN_PERIOD: Duration = Duration::from_secs(1);
+    const ATTACHED_RESCAN_PERIOD: Duration = Duration::from_secs(2);
+    const REOPEN_DENY: Duration = Duration::from_secs(5);
+    const DISCONNECT_DENY: Duration = Duration::from_secs(3);
 
     extern "C" fn signal_handler(sig: libc::c_int) {
         match sig {
@@ -252,11 +267,156 @@ mod linux_loop {
         }
     }
 
+    struct ScanRequest {
+        token: u64,
+        skip_open_paths: HashSet<String>,
+    }
+
+    struct ScanResult {
+        token: u64,
+        candidates: Vec<Candidate>,
+    }
+
+    /// Device enumeration request channel (bounded to one queued request;
+    /// the motion loop remembers a pending token and never blocks on it).
+    type ScanTx = SyncSender<ScanRequest>;
+
+    fn spawn_scanner(
+        waker: Arc<Waker>,
+    ) -> Result<(ScanTx, Receiver<ScanResult>, JoinHandle<()>)> {
+        let (req_tx, req_rx) = mpsc::sync_channel::<ScanRequest>(1);
+        let (res_tx, res_rx) = mpsc::channel::<ScanResult>();
+        let handle = std::thread::Builder::new()
+            .name("rawaccel-scan".into())
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let candidates = scan_mouse_candidates_skipping(&req.skip_open_paths);
+                    if res_tx
+                        .send(ScanResult {
+                            token: req.token,
+                            candidates,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    // Wake the motion loop so it can attach accepted candidates
+                    // without ever polling the scanner channel from the hot path.
+                    waker.wake();
+                }
+            })
+            .context("spawn device scanner thread")?;
+        Ok((req_tx, res_rx, handle))
+    }
+
+    /// SIGHUP disk reload runs on its own worker thread.  The motion loop only
+    /// does a non-blocking `try_send`, so a slow/blocked fsync can never stall
+    /// input handling.
+    fn spawn_reload_worker(
+        state: Arc<DaemonState>,
+    ) -> (SyncSender<()>, Option<JoinHandle<()>>) {
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        match std::thread::Builder::new()
+            .name("rawaccel-reload".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    match state.reload_from_disk() {
+                        Ok(()) => log_msg("config reloaded (SIGHUP)"),
+                        Err(e) => log_err(format!("config reload failed: {e}")),
+                    }
+                }
+            }) {
+            Ok(handle) => (tx, Some(handle)),
+            Err(e) => {
+                log_err(format!("failed to spawn reload worker: {e}"));
+                (tx, None)
+            }
+        }
+    }
+
+    /// Parallel offload for device teardown.
+    ///
+    /// Both `EVIOCGRAB(0)` (an RCU-synchronized ioctl measured at ~8–13 ms per
+    /// device) and closing a uinput fd (kernel virtual-device destruction,
+    /// ~20–45 ms per device) are too slow for the motion loop.  A small
+    /// pre-spawned pool ungrabs and destroys released devices concurrently, so
+    /// the motion loop only enqueues.  Ungrabbing first in each worker also
+    /// returns physical input to the desktop as early as possible instead of
+    /// waiting behind another device's virtual-device teardown.
+    struct Reaper {
+        tx: Option<std::sync::mpsc::Sender<DeviceState>>,
+        workers: Vec<JoinHandle<()>>,
+    }
+
+    impl Reaper {
+        const WORKERS: usize = 4;
+
+        fn spawn() -> Result<Self> {
+            let (tx, rx) = mpsc::channel::<DeviceState>();
+            let rx = Arc::new(std::sync::Mutex::new(rx));
+            let mut workers = Vec::with_capacity(Self::WORKERS);
+            for idx in 0..Self::WORKERS {
+                let rx = rx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name(format!("rawaccel-reap-{idx}"))
+                    .spawn(move || loop {
+                        // Only one worker blocks on recv at a time; once a
+                        // state arrives it is handed off and the next worker
+                        // can immediately take the following release.
+                        let next = {
+                            let guard = rx.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.recv()
+                        };
+                        match next {
+                            Ok(mut state) => {
+                                let _ = state.dev.ungrab();
+                                drop(state);
+                            }
+                            Err(_) => break,
+                        }
+                    });
+                match spawned {
+                    Ok(handle) => workers.push(handle),
+                    Err(e) => {
+                        if workers.is_empty() {
+                            return Err(e).context("spawn device reaper worker");
+                        }
+                        log_err(format!("failed to spawn reaper worker {idx}: {e}"));
+                        break;
+                    }
+                }
+            }
+            Ok(Self {
+                tx: Some(tx),
+                workers,
+            })
+        }
+
+        fn release(&self, state: DeviceState) {
+            if let Some(tx) = &self.tx {
+                if let Err(e) = tx.send(state) {
+                    // All workers exited unexpectedly: fall back to local drop.
+                    drop(e.0);
+                }
+            } else {
+                drop(state);
+            }
+        }
+
+        fn shutdown(&mut self) {
+            self.tx.take();
+            for handle in self.workers.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+
     fn remove_device(
         devices: &mut HashMap<i32, DeviceState>,
         epfd: i32,
         fd: i32,
         reason: &str,
+        reaper: &Reaper,
     ) {
         epoll_del(epfd, fd);
         if let Some(state) = devices.remove(&fd) {
@@ -264,23 +424,56 @@ mod linux_loop {
                 "released {} ({}) [{}]: {}",
                 state.name, state.path, state.device_id, reason
             ));
-            drop(state);
+            reaper.release(state);
         }
+    }
+
+    /// Handle a disconnected/broken device fd: remember a short reopen deny
+    /// window and release the grab / virtual device.
+    fn release_disconnected(
+        devices: &mut HashMap<i32, DeviceState>,
+        epfd: i32,
+        fd: i32,
+        deny_path: &mut HashMap<String, Instant>,
+        deny_id: &mut HashMap<String, Instant>,
+        now: Instant,
+        reaper: &Reaper,
+    ) -> bool {
+        epoll_del(epfd, fd);
+        let Some(state) = devices.remove(&fd) else {
+            return false;
+        };
+        let until = now + DISCONNECT_DENY;
+        deny_path.insert(state.open_path.clone(), until);
+        deny_path.insert(state.path.clone(), until);
+        if !state.device_id.is_empty() {
+            deny_id.insert(state.device_id.clone(), until);
+        }
+        log_msg(format!(
+            "released {} ({}) [{}]: disconnected",
+            state.name, state.path, state.device_id
+        ));
+        reaper.release(state);
+        true
     }
 
     fn neutral_for(dev: &DeviceState) -> DeviceProfile {
         neutral_profile(&dev.profile.dev_cfg)
     }
 
-    /// Attach any newly eligible mouse candidates.  Honours `use_raw_input`,
-    /// `disable`, duplicate device_id/path guard and the reopen deny backoff.
-    fn scan_and_attach(
+    /// Attach newly discovered candidates returned by the scanner thread.
+    /// Runs on the motion loop only for the rare attach event; duplicate and
+    /// deny checks are repeated here against the latest live state because a
+    /// scan result may have raced with config/hotplug changes.
+    fn attach_candidates(
         epfd: i32,
         devices: &mut HashMap<i32, DeviceState>,
         cfg: &AppConfig,
         app: &str,
         deny_path: &mut HashMap<String, Instant>,
         deny_id: &mut HashMap<String, Instant>,
+        candidates: Vec<Candidate>,
+        reaper: &Reaper,
     ) -> usize {
         let now = Instant::now();
         deny_path.retain(|_, until| *until > now);
@@ -290,7 +483,7 @@ mod linux_loop {
         }
         let (mut existing_paths, mut existing_ids) = open_sets(devices);
         let mut added = 0usize;
-        for cand in scan_mouse_candidates() {
+        for cand in candidates {
             if existing_paths.contains(&cand.open_path)
                 || existing_paths.contains(&cand.display_path)
                 || (!cand.device_id.is_empty() && existing_ids.contains(&cand.device_id))
@@ -327,12 +520,12 @@ mod linux_loop {
                                 "epoll_ctl(add) failed for {}: {e}",
                                 cand.open_path
                             ));
-                            let until = Instant::now() + Duration::from_secs(5);
+                            let until = Instant::now() + REOPEN_DENY;
                             deny_path.insert(cand.open_path.clone(), until);
                             if !cand.device_id.is_empty() {
                                 deny_id.insert(cand.device_id.clone(), until);
                             }
-                            drop(state);
+                            reaper.release(state);
                         }
                     }
                 }
@@ -342,7 +535,7 @@ mod linux_loop {
                         "device setup failed for {} ({}): {e}",
                         cand.display_path, cand.device_id
                     ));
-                    let until = Instant::now() + Duration::from_secs(5);
+                    let until = Instant::now() + REOPEN_DENY;
                     deny_path.insert(cand.open_path.clone(), until);
                     deny_path.insert(cand.display_path.clone(), until);
                     if !cand.device_id.is_empty() {
@@ -362,6 +555,7 @@ mod linux_loop {
         devices: &mut HashMap<i32, DeviceState>,
         cfg: &AppConfig,
         app: &str,
+        reaper: &Reaper,
     ) -> usize {
         let mut to_release: Vec<(i32, &'static str)> = Vec::new();
         for (&fd, dev) in devices.iter_mut() {
@@ -384,7 +578,7 @@ mod linux_loop {
         }
         let mut removed = 0usize;
         for (fd, reason) in to_release {
-            remove_device(devices, epfd, fd, reason);
+            remove_device(devices, epfd, fd, reason, reaper);
             removed += 1;
         }
         removed
@@ -399,30 +593,50 @@ mod linux_loop {
         fds.sort_unstable();
         for fd in fds {
             if let Some(dev) = devices.get(&fd) {
-                let s = dev.latency.snapshot();
+                let s = dev.latency.summary();
                 log_msg(format!(
                     "latency {} [{}]: samples={} avg={:.2}us p50={:.2}us p95={:.2}us p99={:.2}us max={:.2}us",
                     dev.name,
                     dev.device_id,
                     s.count,
                     s.avg_us(),
-                    s.percentile(50.0),
-                    s.percentile(95.0),
-                    s.percentile(99.0),
+                    s.p50_us,
+                    s.p95_us,
+                    s.p99_us,
                     s.max_us
                 ));
             }
         }
     }
 
-    pub fn run(shared: Arc<Mutex<Shared>>, config_path: &Path) -> Result<()> {
+    fn scan_skip_paths(
+        devices: &HashMap<i32, DeviceState>,
+        deny_path: &HashMap<String, Instant>,
+        now: Instant,
+    ) -> HashSet<String> {
+        let mut skip = HashSet::with_capacity(devices.len() * 2 + deny_path.len());
+        for d in devices.values() {
+            skip.insert(d.open_path.clone());
+            skip.insert(d.path.clone());
+        }
+        for (path, until) in deny_path {
+            if *until > now {
+                skip.insert(path.clone());
+            }
+        }
+        skip
+    }
+
+    pub fn run(state: Arc<DaemonState>) -> Result<()> {
         let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epfd < 0 {
             bail!("epoll_create1 failed: {}", std::io::Error::last_os_error());
         }
         let _epfd_guard = FdGuard(epfd);
 
-        const INOTIFY_TOKEN: u64 = u64::MAX - 1;
+        let waker = state.waker().clone();
+        epoll_add(epfd, waker.fd(), NOTIFY_TOKEN).context("epoll add notify eventfd")?;
+
         let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         let _inotify_guard = FdGuard(inotify_fd);
         if inotify_fd >= 0 {
@@ -453,7 +667,7 @@ mod linux_loop {
         }
 
         let (mut current_cfg, mut current_app, mut last_cfg_gen, mut last_app_gen, mut last_lat_reset) = {
-            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let s = state.lock();
             (
                 s.cfg.clone(),
                 s.current_app.clone(),
@@ -462,6 +676,10 @@ mod linux_loop {
                 s.latency_reset_generation,
             )
         };
+
+        let (scan_tx, scan_rx, scan_handle) = spawn_scanner(waker.clone())?;
+        let (reload_tx, mut reload_handle) = spawn_reload_worker(state.clone());
+        let mut reaper = Reaper::spawn()?;
 
         let mut devices: HashMap<i32, DeviceState> = HashMap::new();
         let mut deny_path: HashMap<String, Instant> = HashMap::new();
@@ -474,19 +692,27 @@ mod linux_loop {
         let mut last_scan = Instant::now() - Duration::from_secs(10);
         let mut rescan_now = true;
         let mut pending_hotplug: Option<Instant> = None;
-        let mut pending_app_change: Option<Instant> = None;
+        // (first change time, latest app_generation, config at that time, app)
+        let mut pending_app_change: Option<(Instant, u64, AppConfig, String)> = None;
+        let mut scan_token: u64 = 0;
+        let mut pending_scan: Option<u64> = None;
+        let mut stall_last_us: u64 = 0;
+        let mut stall_max_us: u64 = 0;
 
         loop {
             if SHUTDOWN.load(Ordering::Relaxed) {
                 break;
             }
 
-            // Wait for device events / inotify with a short timeout that also
-            // drives config checks, publishing and periodic rescans.
+            // Wait for device events / notify eventfd / inotify.  The timeout
+            // drives the 10 Hz publish, hotplug debounce and periodic rescan.
             let mut events_buf = [libc::epoll_event { events: 0, u64: 0 }; 64];
             let n = unsafe {
                 libc::epoll_wait(epfd, events_buf.as_mut_ptr(), events_buf.len() as i32, 100)
             };
+            let slice_start = Instant::now();
+            let mut notify_woken = false;
+
             if n < 0 {
                 let e = std::io::Error::last_os_error();
                 if e.kind() != std::io::ErrorKind::Interrupted {
@@ -496,6 +722,10 @@ mod linux_loop {
             } else {
                 let mut dead: Vec<i32> = Vec::new();
                 for ev in events_buf.iter().take(n as usize) {
+                    if ev.u64 == NOTIFY_TOKEN {
+                        notify_woken = true;
+                        continue;
+                    }
                     if ev.u64 == INOTIFY_TOKEN {
                         drain_inotify(inotify_fd);
                         if pending_hotplug.is_none() {
@@ -515,36 +745,158 @@ mod linux_loop {
                         dead.push(fd);
                     }
                 }
-                for fd in dead {
-                    if let Some(state) = devices.get(&fd) {
-                        let until = Instant::now() + Duration::from_secs(3);
-                        deny_path.insert(state.open_path.clone(), until);
-                        deny_path.insert(state.path.clone(), until);
-                        if !state.device_id.is_empty() {
-                            deny_id.insert(state.device_id.clone(), until);
+                if !dead.is_empty() {
+                    let now = Instant::now();
+                    let mut released = false;
+                    for fd in dead {
+                        released |= release_disconnected(
+                            &mut devices,
+                            epfd,
+                            fd,
+                            &mut deny_path,
+                            &mut deny_id,
+                            now,
+                            &reaper,
+                        );
+                    }
+                    if released {
+                        publish_now = true;
+                    }
+                }
+
+                // Retry deferred uinput reports even if no new epoll event
+                // arrived (e.g. the last write hit transient EAGAIN).
+                let retry_now = Instant::now();
+                let mut retry_dead: Vec<i32> = Vec::new();
+                for (&fd, dev) in devices.iter_mut() {
+                    if dev.has_pending_emit()
+                        && matches!(
+                            dev.retry_pending_emit(retry_now),
+                            ProcessResult::Disconnected
+                        )
+                    {
+                        retry_dead.push(fd);
+                    }
+                }
+                if !retry_dead.is_empty() {
+                    let now = Instant::now();
+                    let mut released = false;
+                    for fd in retry_dead {
+                        released |= release_disconnected(
+                            &mut devices,
+                            epfd,
+                            fd,
+                            &mut deny_path,
+                            &mut deny_id,
+                            now,
+                            &reaper,
+                        );
+                    }
+                    if released {
+                        publish_now = true;
+                    }
+                }
+            }
+
+            // Config/state notifications (IPC mutations, SIGHUP worker, scan
+            // results) are the ONLY place the motion loop touches Shared's
+            // generation counters; ordinary device wakeups never lock it.
+            if notify_woken {
+                waker.drain();
+
+                let update = {
+                    let s = state.lock();
+                    if s.config_generation != last_cfg_gen
+                        || s.app_generation != last_app_gen
+                        || s.latency_reset_generation != last_lat_reset
+                    {
+                        Some((
+                            s.config_generation,
+                            s.app_generation,
+                            s.latency_reset_generation,
+                            s.cfg.clone(),
+                            s.current_app.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((cfg_gen, app_gen, lat_gen, cfg, app)) = update {
+                    if lat_gen != last_lat_reset {
+                        for dev in devices.values_mut() {
+                            dev.latency.reset();
+                        }
+                        last_lat_reset = lat_gen;
+                        stall_last_us = 0;
+                        stall_max_us = 0;
+                        publish_now = true;
+                    }
+                    if cfg_gen != last_cfg_gen {
+                        let removed = apply_live(epfd, &mut devices, &cfg, &app, &reaper);
+                        log_msg(format!(
+                            "config applied (profile={}, raw_input={}, devices={}, released={})",
+                            cfg.active_profile,
+                            cfg.use_raw_input,
+                            devices.len(),
+                            removed
+                        ));
+                        current_cfg = cfg;
+                        current_app = app;
+                        last_cfg_gen = cfg_gen;
+                        last_app_gen = app_gen;
+                        pending_app_change = None;
+                        rescan_now = true;
+                        publish_now = true;
+                    } else if app_gen != last_app_gen {
+                        // Debounce focus flapping: remember the first change
+                        // time but keep the latest app/config snapshot so the
+                        // debounce expiry on the motion loop needs no lock.
+                        if let Some(pending) = pending_app_change.as_mut() {
+                            pending.1 = app_gen;
+                            pending.2 = cfg;
+                            pending.3 = app;
+                        } else {
+                            pending_app_change =
+                                Some((Instant::now(), app_gen, cfg, app));
                         }
                     }
-                    remove_device(&mut devices, epfd, fd, "disconnected");
-                    publish_now = true;
                 }
-                if n > 0 {
-                    // Device processing is done; refresh periodically below.
+
+                // Drain scan results; attach only the latest token's result.
+                let mut results = Vec::new();
+                while let Ok(res) = scan_rx.try_recv() {
+                    results.push(res);
+                }
+                for res in results {
+                    if pending_scan == Some(res.token) {
+                        pending_scan = None;
+                        let added = attach_candidates(
+                            epfd,
+                            &mut devices,
+                            &current_cfg,
+                            &current_app,
+                            &mut deny_path,
+                            &mut deny_id,
+                            res.candidates,
+                            &reaper,
+                        );
+                        if added > 0 {
+                            publish_now = true;
+                        }
+                    }
                 }
             }
 
             // Async-signal-safe signal flags.
             if RELOAD.swap(false, Ordering::Relaxed) {
-                match load_config(config_path) {
-                    Ok(cfg) => {
-                        let mtime = std::fs::metadata(config_path)
-                            .and_then(|m| m.modified())
-                            .ok();
-                        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        s.install_config(cfg, mtime);
-                        log_msg("config reloaded (SIGHUP)");
+                match reload_tx.try_send(()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(())) => {
+                        // A reload is already queued/running; it will read the
+                        // latest on-disk config, so coalescing is safe.
                     }
-                    Err(e) => {
-                        log_err(format!("config reload failed: {e}"));
+                    Err(TrySendError::Disconnected(())) => {
+                        log_err("config reload worker unavailable");
                     }
                 }
             }
@@ -552,147 +904,130 @@ mod linux_loop {
                 dump_latency(&devices);
             }
 
-            // Snapshot generation counters and (if changed) the new config/app.
-            let update = {
-                let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                if s.config_generation != last_cfg_gen
-                    || s.app_generation != last_app_gen
-                    || s.latency_reset_generation != last_lat_reset
-                {
-                    Some((
-                        s.config_generation,
-                        s.app_generation,
-                        s.latency_reset_generation,
-                        s.cfg.clone(),
-                        s.current_app.clone(),
-                    ))
-                } else {
-                    None
-                }
-            };
-            if let Some((cfg_gen, app_gen, lat_gen, cfg, app)) = update {
-                if lat_gen != last_lat_reset {
-                    for dev in devices.values_mut() {
-                        dev.latency.reset();
-                    }
-                    last_lat_reset = lat_gen;
-                    publish_now = true;
-                }
-                if cfg_gen != last_cfg_gen {
-                    // Config change (reload/push/active profile): apply live.
-                    let removed = apply_live(epfd, &mut devices, &cfg, &app);
-                    log_msg(format!(
-                        "config applied (profile={}, raw_input={}, devices={}, released={})",
-                        cfg.active_profile,
-                        cfg.use_raw_input,
-                        devices.len(),
-                        removed
-                    ));
-                    current_cfg = cfg;
-                    current_app = app;
-                    last_cfg_gen = cfg_gen;
-                    last_app_gen = app_gen;
-                    pending_app_change = None;
-                    rescan_now = true;
-                    publish_now = true;
-                } else if app_gen != last_app_gen {
-                    // Debounce focus flapping: remember first change, apply the
-                    // latest focused app after a 200 ms window (C++
-                    // kActiveAppDebounceNs).
-                    pending_app_change.get_or_insert_with(Instant::now);
-                }
-            }
-
-            // Delayed focus application.
+            // Delayed focus application using the last notification's
+            // cached snapshot (no Shared lock needed on ordinary wakeups).
             let app_pending_due = pending_app_change
-                .map(|t| t.elapsed() >= APP_DEBOUNCE)
+                .as_ref()
+                .map(|p| p.0.elapsed() >= APP_DEBOUNCE)
                 .unwrap_or(false);
             if app_pending_due {
-                let (app_gen, cfg, app) = {
-                    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    (s.app_generation, s.cfg.clone(), s.current_app.clone())
-                };
-                if app_gen != last_app_gen {
-                    let removed = apply_live(epfd, &mut devices, &cfg, &app);
-                    log_msg(format!(
-                        "active app applied: {:?} (profile={}, released={})",
-                        app, cfg.active_profile, removed
-                    ));
-                    current_cfg = cfg;
-                    current_app = app;
-                    last_app_gen = app_gen;
-                    rescan_now = true;
-                    publish_now = true;
+                if let Some((_, app_gen, cfg, app)) = pending_app_change.take() {
+                    if app_gen != last_app_gen {
+                        let removed = apply_live(epfd, &mut devices, &cfg, &app, &reaper);
+                        log_msg(format!(
+                            "active app applied: {:?} (profile={}, released={})",
+                            app, cfg.active_profile, removed
+                        ));
+                        current_cfg = cfg;
+                        current_app = app;
+                        last_app_gen = app_gen;
+                        rescan_now = true;
+                        publish_now = true;
+                    }
                 }
-                pending_app_change = None;
             }
 
-            // Hot-plug / self-heal rescan.
+            // Hot-plug / self-heal rescan: request work from the scanner
+            // thread and return immediately.  A request already in flight is
+            // never rescanned on the motion thread; hotplug/config flags stay
+            // set and trigger one follow-up scan when the result arrives.
             let now = Instant::now();
             let inotify_due = pending_hotplug
-                .map(|t| now.duration_since(t) >= Duration::from_millis(80))
+                .map(|t| now.duration_since(t) >= HOTPLUG_DEBOUNCE)
                 .unwrap_or(false);
             let periodic_due = now.duration_since(last_scan)
                 >= if devices.is_empty() {
-                    Duration::from_secs(1)
+                    EMPTY_RESCAN_PERIOD
                 } else {
-                    Duration::from_secs(2)
+                    ATTACHED_RESCAN_PERIOD
                 };
-            if rescan_now || inotify_due || periodic_due {
-                let added = scan_and_attach(
-                    epfd,
-                    &mut devices,
-                    &current_cfg,
-                    &current_app,
-                    &mut deny_path,
-                    &mut deny_id,
-                );
-                if added > 0 {
-                    publish_now = true;
-                }
-                pending_hotplug = None;
+            if !current_cfg.use_raw_input {
+                // Leave devices untouched while raw input is disabled; no
+                // scanner hardware access is needed until it is re-enabled.
                 rescan_now = false;
-                last_scan = Instant::now();
+                pending_hotplug = None;
+                last_scan = now;
+            } else if (rescan_now || inotify_due || periodic_due) && pending_scan.is_none() {
+                deny_path.retain(|_, until| *until > now);
+                deny_id.retain(|_, until| *until > now);
+                let skip = scan_skip_paths(&devices, &deny_path, now);
+                let next_token = scan_token.wrapping_add(1);
+                match scan_tx.try_send(ScanRequest {
+                    token: next_token,
+                    skip_open_paths: skip,
+                }) {
+                    Ok(()) => {
+                        scan_token = next_token;
+                        pending_scan = Some(next_token);
+                        rescan_now = false;
+                        pending_hotplug = None;
+                        last_scan = Instant::now();
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        // Scanner request slot is busy; retry next wakeup.
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        bail!("device scanner thread stopped unexpectedly");
+                    }
+                }
             }
 
-            // Publish snapshots for IPC status/telemetry at most 10 Hz, or
+            // Publish lightweight precomputed summaries for IPC at 10 Hz, or
             // immediately after topology/config/latency-reset changes.
-            if publish_now || last_publish.elapsed() >= Duration::from_millis(100) {
+            if publish_now || last_publish.elapsed() >= PUBLISH_INTERVAL {
                 let mut snaps: Vec<_> = devices.values().map(|d| d.snapshot()).collect();
                 snaps.sort_by(|a, b| {
                     a.path
                         .cmp(&b.path)
                         .then_with(|| a.device_id.cmp(&b.device_id))
                 });
-                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                s.devices = snaps;
-                s.running = true;
+                {
+                    let mut s = state.lock();
+                    s.devices = snaps;
+                    s.running = true;
+                    s.loop_stall_last_us = stall_last_us;
+                    s.loop_stall_max_us = stall_max_us;
+                }
                 last_publish = Instant::now();
                 publish_now = false;
             }
+
+            // Visibility into busy slices on the motion thread (includes
+            // device processing, notify handling, scans/attach and publish).
+            let slice_us = slice_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            stall_last_us = slice_us;
+            if slice_us > stall_max_us {
+                stall_max_us = slice_us;
+            }
         }
 
-        // Shutdown: release grabs and destroy virtual devices.
+        // Shutdown: release grabs and destroy virtual devices first, then
+        // stop helper threads.
         let fds: Vec<i32> = devices.keys().copied().collect();
         for fd in fds {
             epoll_del(epfd, fd);
             if let Some(state) = devices.remove(&fd) {
                 log_msg(format!("releasing {} on shutdown", state.name));
-                drop(state);
+                reaper.release(state);
             }
         }
+        drop(scan_tx);
+        let _ = scan_handle.join();
+        drop(reload_tx);
+        if let Some(handle) = reload_handle.take() {
+            let _ = handle.join();
+        }
+        // Wait for deferred uinput teardown before the process exits.
+        reaper.shutdown();
         log_msg("daemon stopped");
         Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
-use std::path::Path;
-
-#[cfg(target_os = "linux")]
 use linux_loop::install_signal_handlers;
 
 #[cfg(target_os = "linux")]
-fn run_linux(shared: Arc<Mutex<Shared>>, config_path: &Path) -> Result<()> {
-    linux_loop::run(shared, config_path)
+fn run_linux(state: Arc<DaemonState>) -> Result<()> {
+    linux_loop::run(state)
 }

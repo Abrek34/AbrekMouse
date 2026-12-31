@@ -29,7 +29,10 @@ ProtectClock=true
 ProtectProc=invisible
 ProcSubset=pid
 RestrictNamespaces=true
-RestrictRealtime=true
+# SCHED_FIFO below needs realtime scheduling to stay allowed; the daemon
+# itself never spawns helpers or changes policy, and the low RT priority keeps
+# it from starving kernel/IRQ threads.
+RestrictRealtime=false
 RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
@@ -61,6 +64,11 @@ IPAddressDeny=any
 SupplementaryGroups=input
 
 # Elevate scheduling priority to keep input jitter low under load.
+# Low-band SCHED_FIFO (priority 20 of 1..99) prevents normal CFS tasks from
+# preempting the motion loop mid-batch; Nice=-10 is kept as an extra
+# best-effort priority for environments that cannot apply realtime scheduling.
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=20
 Nice=-10
 
 StandardOutput=journal

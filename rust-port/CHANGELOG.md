@@ -1,5 +1,63 @@
 # Rust Port Changelog
 
+## [2.1.2-rust] — 2026-12-31 — Gecikme / stutter düzeltmeleri
+
+### Düzeltildi / Geliştirildi
+- **Cihaz taraması hareket thread'inden çıkarıldı:** `/dev/input` taraması,
+  `Device::open` + capability ioctl'leri ve `/dev/input/by-id` çözümlemesi
+  artık ayrı `rawaccel-scan` thread'inde çalışır. Tarama isteği
+  `sync_channel(1)` + `try_send`, sonuç `mpsc` + uyandırma `eventfd`'si ile
+  iletilir; token eşleşmeyen eski sonuçlar atılır ve hareket thread'i asla
+  tarama beklemez. Aynı taramada by-id dizini bir kez indekslenir, açık/
+  reddedilmiş yollar `open()` öncesi filtrelenir.
+- **Sıcak döngüde `Shared` kilidi ve disk I/O kaldırıldı:** IPC/config
+  değişiklikleri `eventfd` tabanlı uyandırıcı ile bildirilir; hareket döngüsü
+  generation sayaçlarını yalnız bu uyandırmada okur, sıradan cihaz
+  epoll olaylarında `shared` mutex'ine dokunmaz. `DaemonState` config dosyası
+  işlemlerini ayrı `io` kilidiyle serileştirir ve `save_config`/`fsync`/
+  `load_config` çalışırken `shared` kilidini tutmaz. `SIGHUP` reload'ı ayrı
+  `rawaccel-reload` worker thread'inde çalışır; hareket döngüsü yalnız
+  non-blocking `try_send` yapar (koalesan istekler en güncel dosyayı okur).
+- **Yüksek polling rate zaman politikası düzeltildi:** `keep_time=true`
+  (`poll_time_lock=false`) iken `polling_rate` artık `minimum_time`'ı
+  `1000/rate` ile ezmez; kernel zaman damgaları yalnız yapılandırılmış
+  `[minimum_time, maximum_time]` penceresine kırpılır. Böylece 2/4/8 kHz
+  farelerin 0.125–0.5 ms'lik gerçek rapor aralıkları 1 ms'ye yuvarlanmaz.
+  `poll_time_lock=true` + `polling_rate=0` (otomatik) modu, ölçülen
+  `real_polling_rate` veya sysfs `detected_polling_rate` değerini kullanır.
+- **10 Hz yayın maliyeti azaltıldı:** Cihaz snapshot'ları artık 1000 bucket'lık
+  histogramı klonlamaz; `LatencyStats::summary()` p50/p95/p99 değerlerini tek
+  geçişte, tahsissiz (allocation-free) hesaplar. `SIGUSR1` dökümü de aynı
+  özeti kullanır.
+- **uinput yolu sağlamlaştırıldı:** Bir raporun tüm event'leri + `SYN_REPORT`
+  tek bir `write()` için bitişik tamponda birleştirilir. Geçici yazma
+  hatalarında (`EAGAIN`/`EWOULDBLOCK`, `EINTR`, `ETIMEDOUT`) rapor artık
+  düşürülmez; sınırlı (64 KiB) kuyrukta sırası korunarak tutulur ve hareket
+  döngüsü yeni olay beklemeden yeniden dener. Kuyruk taşması
+  `emit_dropped_reports` ile sayılır; `emit_transient_errors` ve
+  `emit_pending_bytes` status JSON'una eklendi.
+- **Cihaz bırakma hareket döngüsünden çıkarıldı:** Profil `disable` /
+  `use_raw_input=false` / odak değişimi cihazları bırakırken `EVIOCGRAB(0)`
+  ioctl'i çekirdekte cihaz başına ~8–13 ms, uinput fd kapatma ise ~20–45 ms
+  sürebiliyor (3 cihazda ~100 ms döngü kesintisi). Bırakılan `DeviceState`
+  artık 4 worker'lı `rawaccel-reap-*` havuzuna devrediliyor; worker'lar
+  cihazları paralel ungrablayıp sanal cihazlarını yok ediyor. Canlı testte
+  3 cihazı serbest bırakma kesintisi ~98.6 ms'den ~96 µs'ye düştü.
+- **Tanılama:** `status` JSON'una `loop_stall_last_us` / `loop_stall_max_us`
+  eklendi (epoll uyanışından dilim sonuna kadar hareket thread'i işlem süresi;
+  latency reset ile sıfırlanır); CLI `status` bunları ve metin çıktısındaki
+  `Loop stall` satırını da gösterir, cihazların `emit_*` sayaçları JSON'da
+  yer alır.
+- **Servis zamanlaması:** `rawaccel-rust.service` ve GUI'deki gömülü unit
+  `RestrictRealtime=false`, `CPUSchedulingPolicy=fifo`,
+  `CPUSchedulingPriority=20` ile düşük bantlı gerçek zamanlı zamanlama ister;
+  `Nice=-10` ek öncelik olarak korunur.
+- **Testler:** Zaman politikası (yüksek polling + otomatik rate), tek geçişli
+  latency özeti, uinput rapor kodlama / kuyruk sınırı, CLI `status` loop-stall
+  aktarımı ve eventfd uyandırıcı / `DaemonState` disk-dışı kilit davranışı
+  için birim testleri eklendi.
+
+
 ## [2.1.1-rust] — 2026-12-31 — Kararlı Sürüm (InstallGUI güncellemesi)
 
 ### Düzeltildi / Geliştirildi

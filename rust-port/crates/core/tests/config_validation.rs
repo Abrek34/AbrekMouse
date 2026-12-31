@@ -81,13 +81,15 @@ fn device_dpi_and_time_policy_match_original_device_setup() {
     assert_eq!(dc.dpi_factor(), 1.25);
     let policy = dc.time_policy();
     assert!(policy.keep_time);
-    assert_eq!(policy.min_time, 1.0); // 1000 / polling_rate overrides minimum_time
+    // keep_time uses kernel timestamps clamped by the configured window; a
+    // configured polling rate must NOT overwrite minimum_time.
+    assert_eq!(policy.min_time, DEFAULT_TIME_MIN);
     assert_eq!(policy.max_time, 100.0);
-    assert_eq!(dc.effective_time_ms(0.2), 1.0);
+    assert_eq!(dc.effective_time_ms(0.2), 0.2);
     assert_eq!(dc.effective_time_ms(5.0), 5.0);
     assert_eq!(dc.effective_time_ms(200.0), 100.0);
-    assert_eq!(dc.effective_time_ms(f64::NAN), 1.0);
-    assert_eq!(dc.effective_time_ms(f64::INFINITY), 1.0);
+    assert_eq!(dc.effective_time_ms(f64::NAN), DEFAULT_TIME_MIN);
+    assert_eq!(dc.effective_time_ms(f64::INFINITY), DEFAULT_TIME_MIN);
 
     let mut locked = dc.clone();
     locked.poll_time_lock = true;
@@ -98,8 +100,9 @@ fn device_dpi_and_time_policy_match_original_device_setup() {
     assert_eq!(locked.effective_time_ms(7.5), 1.0);
     assert_eq!(locked.effective_time_ms(-3.0), 1.0);
 
-    // poll_time_lock + polling_rate=0: rate is not given, so keep_time stays
-    // true and the configured clamp is used.
+    // poll_time_lock + polling_rate=0: without a measured rate hint the
+    // configured clamp is used; a measured/detected rate turns the lock into
+    // a fixed interval (automatic adjustment).
     let mut no_rate = dc.clone();
     no_rate.polling_rate = 0;
     no_rate.poll_time_lock = true;
@@ -111,13 +114,33 @@ fn device_dpi_and_time_policy_match_original_device_setup() {
     assert_eq!(p.max_time, 50.0);
     assert_eq!(no_rate.effective_time_ms(0.1), 0.25);
     assert_eq!(no_rate.effective_time_ms(75.0), 50.0);
+    let auto = no_rate.time_policy_with_rate(4000);
+    assert!(!auto.keep_time);
+    assert_eq!(auto.min_time, 0.25);
+    assert_eq!(auto.max_time, 0.25);
+    assert_eq!(no_rate.effective_time_ms_with_rate(10.0, 4000), 0.25);
+    // Out-of-range hints are bounded by POLL_RATE_MAX.
+    let auto8k = no_rate.time_policy_with_rate(99_999);
+    assert_eq!(auto8k.min_time, 1000.0 / 8000.0);
 
-    // Configured minimum_time is overwritten by the rate-derived value when a
-    // poll rate is present (original driver.cpp clamp.min = 1000 / rate).
+    // Configured minimum_time is respected under keep_time even when a poll
+    // rate is present (previously it was overwritten by 1000/rate).
     let mut overridden = dc.clone();
     overridden.minimum_time = 5.0;
     let p = overridden.time_policy();
-    assert_eq!(p.min_time, 1.0);
+    assert_eq!(p.min_time, 5.0);
+
+    // A 2/4/8 kHz mouse with a stale/default polling_rate=1000 no longer
+    // clamps real sub-millisecond report intervals up to 1 ms.
+    let mut high_rate_keep = dc.clone();
+    high_rate_keep.polling_rate = 1000;
+    assert_eq!(high_rate_keep.effective_time_ms(0.25), 0.25);
+    assert_eq!(high_rate_keep.effective_time_ms(0.125), 0.125);
+    assert_eq!(high_rate_keep.effective_time_ms(0.01), DEFAULT_TIME_MIN);
+    // An automatic (polling_rate=0) lock does not interfere with keep_time.
+    let mut auto_keep = dc.clone();
+    auto_keep.polling_rate = 0;
+    assert_eq!(auto_keep.effective_time_ms_with_rate(0.125, 8000), 0.125);
 
     let mut high_rate = dc.clone();
     high_rate.polling_rate = 8000;

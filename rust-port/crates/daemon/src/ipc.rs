@@ -11,7 +11,7 @@
 //! - legacy line commands kept response-compatible; JSON commands added for
 //!   `status`, `latency`, `set_active_app`, `set_active_profile`, `set_config`
 
-use crate::state::{sanitize_app_class, Shared};
+use crate::state::{sanitize_app_class, DaemonState};
 use anyhow::{bail, Context, Result};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -21,7 +21,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -273,7 +273,7 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    pub fn start(shared: Arc<Mutex<Shared>>, path: Option<PathBuf>) -> Result<Self> {
+    pub fn start(state: Arc<DaemonState>, path: Option<PathBuf>) -> Result<Self> {
         let path = path.unwrap_or_else(default_socket_path);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -324,7 +324,7 @@ impl IpcServer {
             .name("rawaccel-ipc".into())
             .spawn(move || {
                 if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    accept_loop(listener, shared, input_gid, stop2, active, &sock_path);
+                    accept_loop(listener, state, input_gid, stop2, active, &sock_path);
                 })) {
                     eprintln!("[rawaccel] ipc thread aborted: {e:?}");
                 }
@@ -363,7 +363,7 @@ impl Drop for IpcServer {
 
 fn accept_loop(
     listener: UnixListener,
-    shared: Arc<Mutex<Shared>>,
+    state: Arc<DaemonState>,
     input_gid: Option<libc::gid_t>,
     stop: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
@@ -415,11 +415,11 @@ fn accept_loop(
                         continue;
                     }
                     let guard = ClientGuard(active.clone());
-                    let shared2 = shared.clone();
+                    let state2 = state.clone();
                     let spawn = std::thread::Builder::new().name("rawaccel-ipc-client".into()).spawn(move || {
                         let _guard = guard;
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            handle_client(stream, shared2);
+                            handle_client(stream, state2);
                         }));
                     });
                     if spawn.is_err() {
@@ -459,7 +459,7 @@ fn json_ok(stream: &mut UnixStream, msg: &str) {
     write_resp(stream, &(v.to_string() + "\n"));
 }
 
-fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<Shared>>) {
+fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let deadline = Instant::now() + REQUEST_DEADLINE;
@@ -511,59 +511,64 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<Shared>>) {
             return;
         }
         "status" => {
-            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            write_resp(&mut stream, &(s.status_json() + "\n"));
+            let out = state.status_json();
+            write_resp(&mut stream, &(out + "\n"));
             return;
         }
         "latency" => {
-            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            let snap = s.latency_json();
-            s.latency_reset_generation = s.latency_reset_generation.wrapping_add(1);
+            let snap = state.take_latency_json();
             write_resp(&mut stream, &(snap + "\n"));
             return;
         }
         "reload" => {
-            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            match s.reload_from_disk() {
+            // Disk I/O runs on this IPC worker thread with Shared unlocked.
+            match state.reload_from_disk() {
                 Ok(()) => {
-                    drop(s);
                     println!("[rawaccel] config reloaded via IPC");
                     write_resp(&mut stream, "ok\n");
                 }
                 Err(e) => {
-                    drop(s);
                     write_resp(&mut stream, &format!("error: {e}\n"));
                 }
             }
             return;
         }
         "active" => {
-            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            write_resp(&mut stream, &(s.cfg.active_profile.clone() + "\n"));
+            let out = {
+                let s = state.lock();
+                s.cfg.active_profile.clone() + "\n"
+            };
+            write_resp(&mut stream, &out);
             return;
         }
         "get" => {
-            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            match s.cfg.active_profile() {
-                Some(p) => match serde_json::to_string(&p.prof) {
-                    Ok(j) => write_resp(&mut stream, &(j + "\n")),
-                    Err(e) => write_resp(&mut stream, &format!("error: {e}\n")),
-                },
-                None => write_resp(&mut stream, "error: no active profile\n"),
-            }
+            let out = {
+                let s = state.lock();
+                match s.cfg.active_profile() {
+                    Some(p) => match serde_json::to_string(&p.prof) {
+                        Ok(j) => j + "\n",
+                        Err(e) => format!("error: {e}\n"),
+                    },
+                    None => "error: no active profile\n".to_string(),
+                }
+            };
+            write_resp(&mut stream, &out);
             return;
         }
         "devices" => {
-            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if s.devices.is_empty() {
-                write_resp(&mut stream, "none\n");
-            } else {
-                let mut out = String::new();
-                for d in &s.devices {
-                    out.push_str(&format!("{} ({}) [{}]\n", d.name, d.path, d.device_id));
+            let out = {
+                let s = state.lock();
+                if s.devices.is_empty() {
+                    "none\n".to_string()
+                } else {
+                    let mut out = String::new();
+                    for d in &s.devices {
+                        out.push_str(&format!("{} ({}) [{}]\n", d.name, d.path, d.device_id));
+                    }
+                    out
                 }
-                write_resp(&mut stream, &out);
-            }
+            };
+            write_resp(&mut stream, &out);
             return;
         }
         _ => {}
@@ -577,10 +582,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<Shared>>) {
         if app == "none" {
             app.clear();
         }
-        {
-            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            s.set_active_app(app);
-        }
+        state.set_active_app(app);
         json_ok(&mut stream, "active app updated");
         return;
     }
@@ -590,8 +592,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<Shared>>) {
             json_err(&mut stream, "usage: set_active_profile <name>");
             return;
         }
-        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-        match s.set_active_profile(name) {
+        match state.set_active_profile(name) {
             Ok(()) => json_ok(&mut stream, "active profile updated"),
             Err(e) => json_err(&mut stream, &e.to_string()),
         }
@@ -639,8 +640,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<Shared>>) {
             if !errors.is_empty() {
                 bail!("invalid config: {}", errors.join("; "));
             }
-            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            s.push_config_json(&text)
+            state.push_config_json(&text)
         })();
         match result {
             Ok(()) => {
