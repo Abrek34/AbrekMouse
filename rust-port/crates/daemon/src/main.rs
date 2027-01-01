@@ -1019,6 +1019,9 @@ mod linux_loop {
         }
         // Wait for deferred uinput teardown before the process exits.
         reaper.shutdown();
+        // Return Logitech mice whose onboard profile mode we disabled to
+        // their normal onboard mode on shutdown (matches G HUB / C++ port).
+        crate::hidpp_transport::restore_tracked_onboard_profiles();
         log_msg("daemon stopped");
         Ok(())
     }

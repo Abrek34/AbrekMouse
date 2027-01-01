@@ -704,6 +704,61 @@ fn update_rate_combo_from_status(combo: &ComboBoxText, selected_path: &str, stat
     }
 }
 
+/// Scan Logitech hidraw nodes via the daemon and populate the HIDRAW picker.
+/// The receiver's shared HID++ endpoint (reported by the daemon as
+/// `hidpp_receiver=true`) is the canonical control path for paired wireless
+/// mice; prefer it over the child/consumer HID node of the same mouse.
+fn scan_hidraw_devices(hc: ComboBoxText, status: Label) {
+    spawn_daemon_cmd("hidraw".into(), Duration::from_secs(20), move |res| {
+        match res {
+            Ok(r) => {
+                hc.remove_all();
+                let mut first_id: Option<String> = None;
+                let mut receiver_endpoint_id: Option<String> = None;
+                let mut non_receiver_id: Option<String> = None;
+                for line in r.lines() {
+                    let p = line.split_whitespace().next().unwrap_or("").trim();
+                    if !p.starts_with("/dev/hidraw") { continue; }
+                    let name = line
+                        .split_once("name=")
+                        .map(|(_, n)| n.trim())
+                        .unwrap_or("");
+                    let is_receiver_hidpp = line
+                        .split_whitespace()
+                        .any(|tok| tok == "hidpp_receiver=true");
+                    let label = if name.is_empty() {
+                        p.to_string()
+                    } else if is_receiver_hidpp {
+                        format!("{}  —  {} (HID++ alıcı)", p, name)
+                    } else {
+                        format!("{}  —  {}", p, name)
+                    };
+                    if first_id.is_none() { first_id = Some(p.to_string()); }
+                    if is_receiver_hidpp && receiver_endpoint_id.is_none() {
+                        receiver_endpoint_id = Some(p.to_string());
+                    }
+                    if non_receiver_id.is_none()
+                        && !is_receiver_hidpp
+                        && !name.is_empty()
+                        && !name.to_ascii_lowercase().contains("receiver")
+                    {
+                        non_receiver_id = Some(p.to_string());
+                    }
+                    hc.append(Some(p), &label);
+                }
+                if let Some(id) = receiver_endpoint_id.or(non_receiver_id).or(first_id) {
+                    hc.set_active_id(Some(&id));
+                } else {
+                    hc.append(Some("/dev/hidraw0"), "/dev/hidraw0");
+                    hc.set_active_id(Some("/dev/hidraw0"));
+                }
+                status.set_text("HIDRAW cihazları tarandı.");
+            }
+            Err(e) => status.set_text(&format!("Tarama hata: {e}")),
+        }
+    });
+}
+
 fn make_card(title: &str) -> (GtkBox, GtkBox) {
     let card = GtkBox::new(Orientation::Vertical, 10);
     card.add_css_class("card");
@@ -1259,7 +1314,7 @@ fn build_ui(app: &Application) {
 
     let dpi_lbl = Label::new(Some("DPI"));
     dpi_lbl.add_css_class("field-label");
-    let dpi_spin = SpinButton::with_range(100.0, 32000.0, 50.0);
+    let dpi_spin = SpinButton::with_range(100.0, 44000.0, 50.0);
     dpi_spin.set_value(800.0);
     dpi_spin.set_hexpand(true);
     disable_scroll_spin(&dpi_spin);
@@ -2175,49 +2230,7 @@ fi
         let hc = hidraw_combo.clone();
         let status_c = status.clone();
         btn_scan.connect_clicked(move |_| {
-            let hc_cb = hc.clone();
-            let status_cb = status_c.clone();
-            spawn_daemon_cmd("hidraw".into(), Duration::from_secs(20), move |res| {
-                match res {
-                    Ok(r) => {
-                        hc_cb.remove_all();
-                        let mut first_id: Option<String> = None;
-                        let mut preferred_id: Option<String> = None;
-                        for line in r.lines() {
-                            let p = line.split_whitespace().next().unwrap_or("").trim();
-                            if !p.starts_with("/dev/hidraw") { continue; }
-                            let name = line
-                                .split_once("name=")
-                                .map(|(_, n)| n.trim())
-                                .unwrap_or("");
-                            let label = if name.is_empty() {
-                                p.to_string()
-                            } else {
-                                format!("{}  —  {}", p, name)
-                            };
-                            if first_id.is_none() { first_id = Some(p.to_string()); }
-                            // Prefer the actual peripheral node ("Logitech PRO X 2")
-                            // over the generic receiver shell nodes ("Logitech USB
-                            // Receiver"), which reject HID++ writes with EPIPE.
-                            if preferred_id.is_none()
-                                && !name.is_empty()
-                                && !name.to_ascii_lowercase().contains("receiver")
-                            {
-                                preferred_id = Some(p.to_string());
-                            }
-                            hc_cb.append(Some(p), &label);
-                        }
-                        if let Some(id) = preferred_id.or(first_id) {
-                            hc_cb.set_active_id(Some(&id));
-                        } else {
-                            hc_cb.append(Some("/dev/hidraw0"), "/dev/hidraw0");
-                            hc_cb.set_active_id(Some("/dev/hidraw0"));
-                        }
-                        status_cb.set_text("HIDRAW cihazları tarandı.");
-                    }
-                    Err(e) => status_cb.set_text(&format!("Tarama hata: {e}")),
-                }
-            });
+            scan_hidraw_devices(hc.clone(), status_c.clone());
         });
     }
 
@@ -2493,5 +2506,8 @@ fi
         let r = redraw.clone(); profile_combo.connect_changed(move |_| (r)());
     }
 
+    // Auto-select the usable HID++ endpoint on startup so the DPI/rate/LOD
+    // controls do not default to /dev/hidraw0 (often an unrelated device).
+    scan_hidraw_devices(hidraw_combo.clone(), status.clone());
     window.present();
 }

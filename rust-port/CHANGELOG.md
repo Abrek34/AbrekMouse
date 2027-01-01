@@ -1,5 +1,46 @@
 # Rust Port Changelog
 
+## [2.1.3-rust] — 2027-01-01 — Logitech HID++ DPI / rate / LOD düzeltmesi
+
+### Düzeltildi
+- **HID++ DPI/rate/LOD yazımları artık kalıcı:** Yazma yolları başarılı host
+  yazımından hemen sonra `0x8100` onboard profillerini yeniden açıyor, fare
+  onboard profili yükleyip DPI'ı 800'e geri döndürüyordu. Artık başarılı
+  yazımlar cihazı host modunda bırakır; onboard modu yalnız yazma/doğrulama
+  başarısız olduğunda geri açılır (C++ referansındaki davranış).
+- **Kapanışta onboard mod geri yükleme:** Daemon'un kapattığı onboard mod
+  `(hidraw yolu, cihaz indeksi)` kaydıyla izlenir; normal kapanışta
+  `0x8100` fn1 parametre `0x01` ile onboard mod yeniden açılır ve günlüğe
+  yazılır.
+- **Yazma doğrulaması:** DPI (0x2202 X/Y ve 0x2201), rapor hızı
+  (0x8061/0x8060) ve LOD yazımları geri okunarak doğrulanır; istenen değer
+  etkin değilse onboard mod geri yüklenip `false` döndürülür. Rate
+  yazımında desteklenen yol önce çözülür, desteklenmeyen değer cihaz modunu
+  geçici olarak değiştirmez.
+- **Alıcı HID++ uç noktası seçimi:** Tarama yalnız HID++ rapor kimliklerini
+  (0x10/0x11) taşıyan Logitech hidraw düğümlerini listeler; alıcının
+  klavye/fare yan arayüzleri ve `logitech-hidpp-device` alt düğümü elenir.
+  Logitech PRO X 2 alıcısında (`046d:c54d`) `/dev/hidraw3` paylaşılan HID++
+  uç noktasıdır ve `hidraw` IPC çıktısında `hidpp_receiver=true` ile işaretlenir.
+- **GUI cihaz seçimi:** HID++ paneli açılışta cihazları otomatik tarar,
+  `hidpp_receiver=true` uç noktasını tercih eder ve `/dev/hidraw0`
+  varsayılanına bağlı kalmaz. GUI/CLI/daemon DPI üst sınırı cihazın
+  bildirdiği 44000'e kadar destekler.
+- **Hızlı hata yanıtı:** Alıcı, uyuyan/kapalı fare için HID++ 1.0 `0x8F`
+  `UNKNOWN_DEVICE` hatası döndürdüğünde istek artık zaman aşımını beklemeden
+  başarısız olur; doğrudan cihaz ve alıcı problarında slot 1 önce denenir.
+- **Testler:** HID++ 1.0 hata eşleşmesi, HID++ tanımlayıcı filtresi, prob
+  sırası ve onboard mod kayıt defteri için birim testleri eklendi.
+
+### Doğrulama
+- `cargo test --workspace --locked`: tüm testler geçti (daemon 22 test).
+- Gerçek Logitech PRO X 2 (VMware, `046d:c54d`, `/dev/hidraw3`, cihaz 1)
+  canlı testi: onboard moddan DPI 1600 yazıldı, host modu (2) korundu ve
+  2 saniye sonra geri okuma 1600 kaldı; 800'e dönüş kalıcı doğrulandı.
+  Rate 2000↔1000 Hz ve LOD high↔medium anında doğrulandı. Desteklenmeyen
+  DPI onboard modu değiştirmeden reddedildi. Servis yeniden başlatılırken
+  onboard mod (1) geri açıldı ve kapanış günlüğü doğrulandı.
+
 ## [2.1.2-rust] — 2026-12-31 — Gecikme / stutter düzeltmeleri
 
 ### Düzeltildi / Geliştirildi

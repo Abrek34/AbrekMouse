@@ -2211,11 +2211,11 @@ fn hidpp_ipc_result(resp: &str, ok_json: Value, ok_msg: &str, fail_msg: &str, js
 
 fn cmd_hidpp_set_dpi(args: &[String], json: bool) -> i32 {
     let Ok(dpi) = args[2].parse::<u32>() else {
-        eprintln!("DPI must be an integer from 100 to 32000.");
+        eprintln!("DPI must be an integer from 100 to 44000.");
         return 1;
     };
-    if !(100..=32000).contains(&dpi) {
-        eprintln!("DPI must be an integer from 100 to 32000.");
+    if !(100..=44000).contains(&dpi) {
+        eprintln!("DPI must be an integer from 100 to 44000.");
         return 1;
     }
     let target = match parse_target_arg(args, 3) {

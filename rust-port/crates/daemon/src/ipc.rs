@@ -671,10 +671,11 @@ fn hidpp_command(cmd: &str) -> Option<String> {
         let mut out = String::new();
         for (p, info) in devs {
             out.push_str(&format!(
-                "{} vendor={:04x} product={:04x} name={}\n",
+                "{} vendor={:04x} product={:04x} hidpp_receiver={} name={}\n",
                 p,
                 info.vendor as u16,
                 info.product as u16,
+                h::hidraw_is_receiver_hidpp(&p),
                 h::hidraw_name(&p)
             ));
         }
@@ -872,8 +873,8 @@ fn hidpp_command(cmd: &str) -> Option<String> {
             let Ok(dpi) = parts[2].parse::<u16>() else {
                 return Some("error: invalid dpi\n".into());
             };
-            if dpi == 0 || dpi > 32000 {
-                return Some("error: dpi out of range (1-32000)\n".into());
+            if dpi == 0 || dpi > 44000 {
+                return Some("error: dpi out of range (1-44000)\n".into());
             }
             let target = match parse_target(&parts, 3) {
                 Ok(t) => t,

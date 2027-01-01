@@ -107,7 +107,20 @@ rawaccel-cli-rust reload
 rawaccel-cli-rust hidpp --json
 rawaccel-cli-rust receivers --json
 rawaccel-cli-rust hidpp-set-lod /dev/hidraw3 low
+rawaccel-cli-rust hidpp-set-dpi /dev/hidraw3 1600 1
+rawaccel-cli-rust hidpp-set-rate /dev/hidraw3 1000 1
 ```
+
+## Logitech HID++ (DPI / rate / LOD)
+- GUI HID++ paneli açılışta cihazları tarar ve alıcının paylaşılan HID++
+  uç noktasını (`hidraw` çıktısında `hidpp_receiver=true`, örn. PRO X 2
+  alıcısında `/dev/hidraw3`) otomatik seçer; `Logitech USB Receiver` yan
+  arayüzleri ve `logitech-hidpp-device` alt düğümü listelenmez.
+- Başarılı DPI/rate/LOD yazımları cihazı host modunda bırakır; yazma veya
+  geri okuma doğrulaması başarısız olursa onboard mod geri açılır. Daemon
+  normal kapanışta kendi kapattığı onboard modu yeniden açar.
+- DPI değeri cihazın bildirdiği listeyle sınırlıdır (PRO X 2'de 100–44000);
+  rate ve LOD yazımları cihazdan geri okunarak doğrulanır.
 
 ## Config uyumluluğu
 - Rust şeması (`dev_cfg`/`prof`) korunur; mevcut canlı config'e dokunulmaz.

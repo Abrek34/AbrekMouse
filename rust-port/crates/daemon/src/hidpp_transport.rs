@@ -4,7 +4,7 @@ use rawaccel_core::logitech::{
     parse_receiver_pairing, HidppFeature, HidppFeatureMetadata, HidppFirmwareRecord,
     HidppLiftOffDistance, HidppPairingSlot,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -20,6 +20,37 @@ const FEATURE_SET_ID: u16 = 0x0001;
 
 fn ms(v: u64) -> Duration {
     Duration::from_millis(v)
+}
+
+/// Ordered HID++ device-index probes for a hidraw node.
+///
+/// Receiver nodes expose the paired mouse on slots 1..N.  Direct/device-
+/// specific nodes (for example the `logitech-hidpp-device` child of a
+/// Lightspeed receiver) can still answer on slot 1, while genuinely direct
+/// USB/Bluetooth endpoints usually answer on 0xFF or 0x00.  Probing slot 1
+/// first keeps the PRO X 2 child node fast instead of stalling for 3 s on
+/// 0xFF and discarding replies whose device-index byte is rewritten to 1.
+fn active_device_probe_order(product_id: u16) -> Vec<(u8, Duration)> {
+    let paired = logitech_receiver_max_paired_devices(product_id);
+    if paired > 0 {
+        let mut out = Vec::new();
+        for i in 1..=(paired as u8).min(6) {
+            // A sleeping wireless mouse can take >1s to answer the first
+            // request; C++ reference waits 3000ms on the first paired slot,
+            // then 900ms for the remaining candidates.
+            out.push((i, if i == 1 { ms(3000) } else { ms(900) }));
+        }
+        return out;
+    }
+    let mut out = vec![
+        (1u8, ms(2000)),
+        (0xFF, ms(900)),
+        (0x00, ms(900)),
+    ];
+    for i in 2..=6u8 {
+        out.push((i, ms(300)));
+    }
+    out
 }
 
 /// Global per-hidraw-path lock registry. Holding the guard for the lifetime
@@ -82,6 +113,23 @@ fn is_feature_error(
     buf.len() >= 6
         && buf[1] == device_index
         && buf[2] == 0xFF
+        && buf[3] == feature_index
+        && buf[4] == ((function << 4) | (sw & 0x0F))
+}
+
+/// HID++ 1.0 error reply to a HID++ 2.0 feature call (for example the
+/// receiver's `UNKNOWN_DEVICE` when the wireless mouse is asleep/off):
+/// `[0x10, device, 0x8F, feature_index, function<<4|sw, error]`.
+fn is_hidpp10_feature_error(
+    buf: &[u8],
+    device_index: u8,
+    feature_index: u8,
+    function: u8,
+    sw: u8,
+) -> bool {
+    buf.len() >= 6
+        && buf[1] == device_index
+        && buf[2] == 0x8F
         && buf[3] == feature_index
         && buf[4] == ((function << 4) | (sw & 0x0F))
 }
@@ -304,15 +352,27 @@ impl HidppTransport {
             }
             // HID++ 2.0 error frame: byte 2 = 0xFF, byte 3 repeats the
             // failed feature index, byte 4 repeats (function << 4 | sw id)
-            // and byte 5 is the error code.  HID++ 1.0 0x8F frames belong to
-            // register reads and are ignored here.
+            // and byte 5 is the error code.
             if buf[2] == 0xFF {
                 if is_feature_error(&buf[..n], device_index, feature_index, function, sw) {
                     return Ok(None);
                 }
                 continue;
             }
+            // A HID++ 1.0 error reply (0x8F) can also answer a 2.0 feature
+            // call, e.g. the receiver returns UNKNOWN_DEVICE immediately when
+            // the paired mouse is asleep/off.  Match it and fail fast rather
+            // than burning the full request timeout.
             if buf[2] == 0x8F {
+                if is_hidpp10_feature_error(
+                    &buf[..n],
+                    device_index,
+                    feature_index,
+                    function,
+                    sw,
+                ) {
+                    return Ok(None);
+                }
                 continue;
             }
             if buf[2] != feature_index
@@ -376,42 +436,7 @@ impl HidppTransport {
     /// or 0x00. FeatureSet (0x0001) is mandatory on HID++ 2.0 devices and is
     /// used as the cheap presence probe.
     pub fn find_active_device(&mut self, product_id: u16) -> std::io::Result<Option<u8>> {
-        let mut candidates: Vec<u8> = Vec::new();
-        let paired = logitech_receiver_max_paired_devices(product_id);
-        let receiver_node = paired > 0;
-        if receiver_node {
-            // Receiver node: the HID++ endpoint we can actually control is the
-            // paired mouse on slot 1..N.  Do not fall back to 0xFF/0x00 here:
-            // those identify the receiver shell, which carries no mouse
-            // DPI/rate features.
-            for i in 1..=(paired as u8).min(6) {
-                candidates.push(i);
-            }
-        } else {
-            // Direct/device-specific node (e.g. hidraw4 for PRO X 2).
-            candidates.push(0xFF);
-            candidates.push(0x00);
-            for i in 1..=6u8 {
-                candidates.push(i);
-            }
-        }
-        let mut first = true;
-        let mut first_slot = true;
-        for idx in candidates {
-            // A sleeping wireless mouse can take >1s to answer the first
-            // request; C++ reference waits 3000ms on the first paired slot,
-            // then 900ms for the remaining candidates.
-            let timeout = if first {
-                ms(3000)
-            } else if !receiver_node && idx >= 1 && !first_slot {
-                ms(300)
-            } else {
-                ms(900)
-            };
-            if idx >= 1 {
-                first_slot = false;
-            }
-            first = false;
+        for (idx, timeout) in active_device_probe_order(product_id) {
             if self
                 .get_feature_index_raw(idx, FEATURE_SET_ID, timeout)?
                 .is_some()
@@ -884,9 +909,35 @@ impl HidppTransport {
             distance as u8,
         ];
         let onboard = disable_onboard_profiles(self, target)?;
-        let res = self.request_feature(target, fi, 0x06, &params, ms(700));
-        restore_onboard_profiles(self, target, onboard);
-        Ok(res?.is_some())
+        match self.request_feature(target, fi, 0x06, &params, ms(700)) {
+            Ok(Some(_)) => {
+                // Verify the new LOD took effect while leaving onboard mode
+                // disabled (host mode) so the device does not reload its
+                // onboard profile and revert the setting.
+                let verified = match self.request_feature(target, fi, 0x5, &[0, 0, 0], ms(700)) {
+                    Ok(Some(cur)) => cur.len() >= 10 && cur[9] == distance as u8,
+                    Ok(None) => false,
+                    Err(e) => {
+                        restore_onboard_profiles(self, target, onboard);
+                        return Err(e);
+                    }
+                };
+                if verified {
+                    Ok(true)
+                } else {
+                    restore_onboard_profiles(self, target, onboard);
+                    Ok(false)
+                }
+            }
+            Ok(None) => {
+                restore_onboard_profiles(self, target, onboard);
+                Ok(false)
+            }
+            Err(e) => {
+                restore_onboard_profiles(self, target, onboard);
+                Err(e)
+            }
+        }
     }
 
     /// Read receiver pairing slots (HID++ 1.0 register 0x02B5), read-only.
@@ -1048,6 +1099,87 @@ pub fn hidraw_name(path: &str) -> String {
     String::new()
 }
 
+/// True when this hidraw node is the receiver's shared HID++ interface with
+/// at least one HID++ child device (the paired mouse exposed by
+/// `logitech-hidpp-device`).  This is the canonical endpoint for DPI/rate/LOD
+/// writes; the child hidraw node itself is only a proxy through the kernel
+/// driver and is slower/flakier to address.
+pub fn hidraw_is_receiver_hidpp(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let dev_dir = format!("/sys/class/hidraw/{name}/device");
+    let Ok(entries) = std::fs::read_dir(&dev_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let child = ent.path();
+        if !child.is_dir() {
+            continue;
+        }
+        let fname = ent.file_name();
+        let Some(fname) = fname.to_str() else {
+            continue;
+        };
+        // Child HID device names look like "0003:046D:40A9.0005"; plain
+        // sysfs subdirectories (power, hidraw, input, ...) have no ':'.
+        if !fname.contains(':') {
+            continue;
+        }
+        if let Ok(driver) = std::fs::read_link(child.join("driver")) {
+            if driver.file_name().and_then(|n| n.to_str()) == Some("logitech-hidpp-device") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when a HID report descriptor declares the HID++ report IDs used by
+/// the long/short protocol (0x10 and 0x11).  Logitech receiver side interfaces
+/// for mouse/keyboard (hidraw1/hidraw2) carry no such reports.  The kernel's
+/// `logitech-hidpp-device` child node (hidraw4) mirrors the HID++ reports but
+/// is not the shared receiver transport, so `hidraw_is_receiver_child()`
+/// filters that one out separately.
+fn descriptor_has_hidpp_reports(bytes: &[u8]) -> bool {
+    let has = |id: u8| bytes.windows(2).any(|w| w == [0x85, id]);
+    has(0x10) && has(0x11)
+}
+
+fn hidraw_has_hidpp_descriptor(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let desc_path = format!("/sys/class/hidraw/{name}/device/report_descriptor");
+    match std::fs::read(desc_path) {
+        Ok(bytes) => descriptor_has_hidpp_reports(&bytes),
+        // If sysfs cannot be read, keep the node rather than hiding a
+        // potentially valid endpoint on unusual kernels/setups.
+        Err(_) => true,
+    }
+}
+
+/// True for a hidraw node under a `logitech-hidpp-device` child of a
+/// Logitech DJ/Lightspeed receiver: its parent HID device is bound to
+/// `logitech-djreceiver`.  Such a node duplicates the paired peripheral's
+/// HID++ reports through the kernel driver and is slow/unreliable as a
+/// transport; the parent receiver hidraw endpoint is the canonical path.
+fn hidraw_is_receiver_child(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Ok(real) = std::fs::canonicalize(format!("/sys/class/hidraw/{name}/device")) else {
+        return false;
+    };
+    let Some(parent) = real.parent() else {
+        return false;
+    };
+    std::fs::read_link(parent.join("driver"))
+        .ok()
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .is_some_and(|n| n == "logitech-djreceiver")
+}
+
 pub fn scan_logitech_hidraw() -> Vec<(String, HidrawDevInfo)> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir("/dev") else {
@@ -1058,14 +1190,18 @@ pub fn scan_logitech_hidraw() -> Vec<(String, HidrawDevInfo)> {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !name.starts_with("hidraw") {
+        let path_str = path.to_string_lossy().to_string();
+        if !name.starts_with("hidraw")
+            || hidraw_is_receiver_child(&path_str)
+            || !hidraw_has_hidpp_descriptor(&path_str)
+        {
             continue;
         }
         if let Ok(t) = HidppTransport::open(&path) {
             if let Some(info) = hidraw_devinfo(t.fd()) {
                 let vendor = info.vendor as u16;
                 if vendor == 0x046d {
-                    out.push((path.to_string_lossy().to_string(), info));
+                    out.push((path_str, info));
                 }
             }
         }
@@ -1334,6 +1470,70 @@ struct OnboardGuardState {
     prior_known: bool,
 }
 
+/// Device endpoints whose onboard profile mode was switched off by us and
+/// should be restored to ON when the daemon stops (matching G HUB / the C++
+/// port).  Keys are `(hidraw_path, device_index)`.  Successful host writes
+/// intentionally leave the device in host mode; restoring immediately would
+/// make the mouse reload its onboard profile and revert the DPI/rate/LOD we
+/// just applied.
+fn onboard_disabled_registry() -> &'static std::sync::Mutex<HashSet<(String, u8)>> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<HashSet<(String, u8)>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn mark_onboard_disabled(path: &str, idx: u8) {
+    let mut reg = onboard_disabled_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.insert((path.to_string(), idx));
+}
+
+fn clear_onboard_disabled(path: &str, idx: u8) {
+    let mut reg = onboard_disabled_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.remove(&(path.to_string(), idx));
+}
+
+/// Restore onboard profile mode ON for every endpoint we left in host mode.
+/// Called once from the daemon shutdown path; failures are logged but never
+/// prevent shutdown.
+pub fn restore_tracked_onboard_profiles() {
+    let entries: Vec<(String, u8)> = {
+        let reg = onboard_disabled_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.iter().cloned().collect()
+    };
+    for (path, idx) in entries {
+        let result = (|| -> std::io::Result<bool> {
+            let mut t = HidppTransport::open(&path)?;
+            let Some(fi) = t.resolve_feature(idx, HidppFeature::OnboardProfiles, ms(450))?
+            else {
+                return Ok(true);
+            };
+            // fn 1 (0x10), param 0x01 = Onboard Mode ON.
+            Ok(t.request_feature(idx, fi, 0x1, &[0x01], ms(500))?
+                .is_some())
+        })();
+        match result {
+            Ok(true) => {
+                clear_onboard_disabled(&path, idx);
+                eprintln!(
+                    "[rawaccel] HID++ {path} device {idx}: onboard profile mode restored (ON) on shutdown"
+                );
+            }
+            Ok(false) => eprintln!(
+                "[rawaccel] WARN: HID++ {path} device {idx}: failed to restore onboard profile mode on shutdown"
+            ),
+            Err(e) => eprintln!(
+                "[rawaccel] WARN: HID++ {path} device {idx}: failed to restore onboard profile mode on shutdown: {e}"
+            ),
+        }
+    }
+}
+
 fn disable_onboard_profiles(
     t: &mut HidppTransport,
     idx: u8,
@@ -1365,6 +1565,9 @@ fn disable_onboard_profiles(
         Ok(None) => false,
         Err(e) => return Err(e),
     };
+    if disabled {
+        mark_onboard_disabled(t.path(), idx);
+    }
     Ok(OnboardGuardState {
         feature_index: Some(fi),
         restore: disabled,
@@ -1382,18 +1585,19 @@ fn restore_onboard_profiles(t: &mut HidppTransport, idx: u8, state: OnboardGuard
     // fn 1 (0x10), param 0x01 = Onboard Mode ON (the device's normal mode).
     match t.request_feature(idx, fi, 0x1, &[0x01], ms(500)) {
         Ok(Some(_)) => {
+            clear_onboard_disabled(t.path(), idx);
             if state.prior_known {
                 eprintln!(
-                    "[rawaccel] HID++ device index {idx}: onboard profile mode restored (ON) after host write"
+                    "[rawaccel] HID++ device index {idx}: onboard profile mode restored (ON) after failed host write"
                 );
             } else {
                 eprintln!(
-                    "[rawaccel] HID++ device index {idx}: onboard state was unreadable; restored ON after host write"
+                    "[rawaccel] HID++ device index {idx}: onboard state was unreadable; restored ON after failed host write"
                 );
             }
         }
         Ok(None) => eprintln!(
-            "[rawaccel] WARN: HID++ device index {idx}: failed to restore onboard profile mode after host write"
+            "[rawaccel] WARN: HID++ device index {idx}: failed to restore onboard profile mode after failed host write"
         ),
         Err(e) => eprintln!(
             "[rawaccel] WARN: HID++ device index {idx}: failed to restore onboard profile mode: {e}"
@@ -1517,14 +1721,18 @@ pub fn set_dpi_at(path: &str, dpi: u16, target: Option<u8>) -> std::io::Result<b
         // lod=0 (INVALID_ARGUMENT).  Preserve the current LOD, clamped to the
         // valid 1..3 range, and only send 0 when the sensor does not support
         // LOD at all — same rule as the C++ reference.
+        let mut supports_y = false;
         let mut lod_param = 0u8;
         if let Some(caps) = t.request_feature(idx, fi, 0x1, &[0, 0, 0], ms(450))? {
-            if caps.len() >= 3 && (caps[2] & 0x02) != 0 {
-                let current_lod = t
-                    .request_feature(idx, fi, 0x5, &[0, 0, 0], ms(450))?
-                    .and_then(|p| if p.len() >= 10 { Some(p[9]) } else { None })
-                    .unwrap_or(1);
-                lod_param = current_lod.clamp(1, 3);
+            if caps.len() >= 3 {
+                supports_y = (caps[2] & 0x01) != 0;
+                if (caps[2] & 0x02) != 0 {
+                    let current_lod = t
+                        .request_feature(idx, fi, 0x5, &[0, 0, 0], ms(450))?
+                        .and_then(|p| if p.len() >= 10 { Some(p[9]) } else { None })
+                        .unwrap_or(1);
+                    lod_param = current_lod.clamp(1, 3);
+                }
             }
         }
         let params = [
@@ -1536,9 +1744,57 @@ pub fn set_dpi_at(path: &str, dpi: u16, target: Option<u8>) -> std::io::Result<b
             lod_param,
         ];
         let onboard = disable_onboard_profiles(&mut t, idx)?;
-        let res = t.request_feature(idx, fi, 0x6, &params, ms(700));
-        restore_onboard_profiles(&mut t, idx, onboard);
-        return Ok(res?.is_some());
+        match t.request_feature(idx, fi, 0x6, &params, ms(700)) {
+            Ok(Some(_)) => {
+                // Verify the requested DPI is really active.  On success leave
+                // onboard mode disabled (host mode) so the mouse does not
+                // reload its onboard profile and revert DPI; restore only if
+                // the host write did not take effect.
+                let mut verified = false;
+                let mut read_err = None;
+                for attempt in 0..2 {
+                    match t.request_feature(idx, fi, 0x5, &[0, 0, 0], ms(700)) {
+                        Ok(Some(cur)) if cur.len() >= 5 => {
+                            let cur_x = u16::from_be_bytes([cur[1], cur[2]]);
+                            let mut ok = cur_x == dpi;
+                            if supports_y && cur.len() >= 7 {
+                                let cur_y = u16::from_be_bytes([cur[5], cur[6]]);
+                                ok = ok && cur_y == dpi;
+                            }
+                            if ok {
+                                verified = true;
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            read_err = Some(e);
+                            break;
+                        }
+                    }
+                    if attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                if let Some(e) = read_err {
+                    restore_onboard_profiles(&mut t, idx, onboard);
+                    return Err(e);
+                }
+                if verified {
+                    return Ok(true);
+                }
+                restore_onboard_profiles(&mut t, idx, onboard);
+                return Ok(false);
+            }
+            Ok(None) => {
+                restore_onboard_profiles(&mut t, idx, onboard);
+                return Ok(false);
+            }
+            Err(e) => {
+                restore_onboard_profiles(&mut t, idx, onboard);
+                return Err(e);
+            }
+        }
     }
     if let Some(fi) = t.resolve_feature(idx, HidppFeature::AdjustableDpi, ms(450))? {
         let levels = read_legacy_dpi_levels(&mut t, idx, fi)?;
@@ -1547,9 +1803,33 @@ pub fn set_dpi_at(path: &str, dpi: u16, target: Option<u8>) -> std::io::Result<b
         }
         let params = [0u8, (dpi >> 8) as u8, (dpi & 0xFF) as u8];
         let onboard = disable_onboard_profiles(&mut t, idx)?;
-        let res = t.request_feature(idx, fi, 0x3, &params, ms(700));
-        restore_onboard_profiles(&mut t, idx, onboard);
-        return Ok(res?.is_some());
+        match t.request_feature(idx, fi, 0x3, &params, ms(700)) {
+            Ok(Some(_)) => {
+                let verified = match t.request_feature(idx, fi, 0x2, &[0, 0, 0], ms(700)) {
+                    Ok(Some(cur)) if cur.len() >= 3 => {
+                        u16::from_be_bytes([cur[1], cur[2]]) == dpi
+                    }
+                    Ok(_) => false,
+                    Err(e) => {
+                        restore_onboard_profiles(&mut t, idx, onboard);
+                        return Err(e);
+                    }
+                };
+                if verified {
+                    return Ok(true);
+                }
+                restore_onboard_profiles(&mut t, idx, onboard);
+                return Ok(false);
+            }
+            Ok(None) => {
+                restore_onboard_profiles(&mut t, idx, onboard);
+                return Ok(false);
+            }
+            Err(e) => {
+                restore_onboard_profiles(&mut t, idx, onboard);
+                return Err(e);
+            }
+        }
     }
     Ok(false)
 }
@@ -1564,7 +1844,10 @@ fn set_report_rate_hz_path(path: &str, hz: u32, target: Option<u8>) -> std::io::
         },
     };
 
+    // Resolve both supported write paths before touching the device mode, so
+    // an unsupported rate never briefly disables/restores onboard profiles.
     // Extended Adjustable Report Rate (0x8061) first: supports 125..8000 Hz.
+    let mut extended_target: Option<(u8, u8)> = None;
     if let Some(fi) =
         t.resolve_feature(idx, HidppFeature::ExtendedAdjustableReportRate, ms(450))?
     {
@@ -1573,37 +1856,87 @@ fn set_report_rate_hz_path(path: &str, hz: u32, target: Option<u8>) -> std::io::
                 if supported.len() >= 2 {
                     let mask = u16::from_be_bytes([supported[0], supported[1]]);
                     if (mask & (1u16 << code)) != 0 {
-                        let params = [code, 0, 0];
-                        let onboard = disable_onboard_profiles(&mut t, idx)?;
-                        let res = t.request_feature(idx, fi, 0x3, &params, ms(700));
-                        restore_onboard_profiles(&mut t, idx, onboard);
-                        if res?.is_some() {
-                            return Ok(true);
-                        }
+                        extended_target = Some((fi, code));
                     }
                 }
             }
         }
     }
-
     // Legacy Report Rate (0x8060): code = report period in ms (1..8).
+    let mut legacy_target: Option<(u8, u8)> = None;
     if let Some(fi) = t.resolve_feature(idx, HidppFeature::ReportRate, ms(450))? {
         if let Some(code) = hz_to_rate_code(false, hz) {
             if let Some(supported) = t.request_feature(idx, fi, 0x0, &[], ms(450))? {
                 if let Some(&mask) = supported.first() {
                     if code > 0 && ((mask >> (code - 1)) & 0x01) != 0 {
-                        let params = [code, 0, 0];
-                        let onboard = disable_onboard_profiles(&mut t, idx)?;
-                        let res = t.request_feature(idx, fi, 0x2, &params, ms(700));
-                        restore_onboard_profiles(&mut t, idx, onboard);
-                        if res?.is_some() {
-                            return Ok(true);
-                        }
+                        legacy_target = Some((fi, code));
                     }
                 }
             }
         }
     }
+    if extended_target.is_none() && legacy_target.is_none() {
+        return Ok(false);
+    }
+
+    let onboard = disable_onboard_profiles(&mut t, idx)?;
+    if let Some((fi, code)) = extended_target {
+        match t.request_feature(idx, fi, 0x3, &[code, 0, 0], ms(700)) {
+            Ok(Some(_)) => {
+                // Verify when the current rate is readable; a missing read
+                // reply is not treated as a failed write because some
+                // firmware acknowledges SetReportRate without exposing the
+                // active connection type immediately.
+                let mut mismatch = false;
+                match read_extended_rate_info(&mut t, idx, fi) {
+                    Ok((Some(read_hz), _)) => mismatch = read_hz != hz,
+                    Ok((None, _)) => {}
+                    Err(e) => {
+                        restore_onboard_profiles(&mut t, idx, onboard);
+                        return Err(e);
+                    }
+                }
+                if !mismatch {
+                    return Ok(true);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                restore_onboard_profiles(&mut t, idx, onboard);
+                return Err(e);
+            }
+        }
+    }
+    if let Some((fi, code)) = legacy_target {
+        match t.request_feature(idx, fi, 0x2, &[code, 0, 0], ms(700)) {
+            Ok(Some(_)) => {
+                let mut mismatch = false;
+                match t.request_feature(idx, fi, 0x1, &[], ms(700)) {
+                    Ok(Some(p)) => {
+                        if let Some(&read_code) = p.first() {
+                            if let Some(read_hz) = rate_code_to_hz(false, read_code) {
+                                mismatch = read_hz != hz;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        restore_onboard_profiles(&mut t, idx, onboard);
+                        return Err(e);
+                    }
+                }
+                if !mismatch {
+                    return Ok(true);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                restore_onboard_profiles(&mut t, idx, onboard);
+                return Err(e);
+            }
+        }
+    }
+    restore_onboard_profiles(&mut t, idx, onboard);
     Ok(false)
 }
 
@@ -1716,6 +2049,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidpp10_error_frame_matches_feature_call_identity() {
+        // Receiver replies UNKNOWN_DEVICE (0x08) to feature index 0x00 fn 0x0 sw 1
+        // when the paired wireless mouse is asleep or powered off.
+        let frame = [0x10, 0x01, 0x8F, 0x00, 0x01, 0x08, 0x00];
+        assert!(is_hidpp10_feature_error(&frame, 0x01, 0x00, 0x0, 0x1));
+        assert!(!is_hidpp10_feature_error(&frame, 0x01, 0x09, 0x0, 0x1));
+        assert!(!is_hidpp10_feature_error(&frame, 0x01, 0x00, 0x0, 0x2));
+        assert!(!is_hidpp10_feature_error(&frame[..5], 0x01, 0x00, 0x0, 0x1));
+        // Unrelated 1.0 register errors must not terminate feature calls.
+        let reg = [0x10, 0x01, 0x8F, 0x81, 0x00, 0x02, 0x00];
+        assert!(!is_hidpp10_feature_error(&reg, 0x01, 0x00, 0x0, 0x1));
+    }
+
+    #[test]
     fn hidraw_path_validation_rejects_arbitrary_files() {
         for bad in [
             "/tmp/victim",
@@ -1766,5 +2113,70 @@ mod tests {
         assert!(!is_feature_error(&frame, 0x01, 0x0A, 0x2, 0x4));
         assert!(!is_feature_error(&frame, 0x01, 0x0B, 0x2, 0x5));
         assert!(!is_feature_error(&frame[..5], 0x01, 0x0A, 0x2, 0x5));
+    }
+
+    #[test]
+    fn hidpp_descriptor_detection_requires_short_and_long_report_ids() {
+        // Receiver HID++ transport interface (PRO X 2 / c54d hidraw3).
+        let hidpp = [0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x10, 0x85, 0x11];
+        assert!(descriptor_has_hidpp_reports(&hidpp));
+        // Generic desktop mouse/keyboard side interfaces on the same receiver
+        // have the vendor page later but no HID++ 0x10/0x11 report IDs.
+        let mouse = [0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x06, 0x00, 0xFF];
+        let keyboard = [0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07];
+        assert!(!descriptor_has_hidpp_reports(&mouse));
+        assert!(!descriptor_has_hidpp_reports(&keyboard));
+        // Only one of the two required report IDs is not enough.
+        assert!(!descriptor_has_hidpp_reports(&[0x85, 0x10, 0x00]));
+        assert!(!descriptor_has_hidpp_reports(&[]));
+    }
+
+    #[test]
+    fn active_device_probe_order_prefers_slot_one() {
+        // Lightspeed receiver (1 slot): probe paired slot 1 with the long
+        // initial timeout, never the receiver shell indexes.
+        let receiver = active_device_probe_order(0xc54d);
+        assert_eq!(receiver.len(), 1);
+        assert_eq!(receiver[0].0, 1);
+        assert_eq!(receiver[0].1, ms(3000));
+
+        // Direct/pair-child node: slot 1 first so the PRO X 2 child node does
+        // not stall 3 s on 0xFF replies whose device byte is rewritten to 1.
+        let direct = active_device_probe_order(0x40a9);
+        assert_eq!(direct[0].0, 1);
+        assert_eq!(direct[0].1, ms(2000));
+        assert!(direct.iter().any(|(idx, _)| *idx == 0xFF));
+        assert!(direct.iter().any(|(idx, _)| *idx == 0x00));
+        for slot in 2..=6u8 {
+            assert!(direct.iter().any(|(idx, _)| *idx == slot));
+        }
+    }
+
+    #[test]
+    fn onboard_disabled_registry_tracks_and_clears_by_path_and_index() {
+        let path = "/dev/hidraw-test-onboard-tracker";
+        mark_onboard_disabled(path, 1);
+        {
+            let reg = onboard_disabled_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(reg.contains(&(path.to_string(), 1)));
+            assert!(!reg.contains(&(path.to_string(), 2)));
+        }
+        // Clearing a different index must not drop the tracked entry.
+        clear_onboard_disabled(path, 2);
+        {
+            let reg = onboard_disabled_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(reg.contains(&(path.to_string(), 1)));
+        }
+        clear_onboard_disabled(path, 1);
+        {
+            let reg = onboard_disabled_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!reg.contains(&(path.to_string(), 1)));
+        }
     }
 }
